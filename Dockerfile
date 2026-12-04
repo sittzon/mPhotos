@@ -7,15 +7,15 @@ COPY /package.json .
 COPY /package-lock.json .
 
 COPY /src/ ./src
-COPY /.env.docker ./
 COPY /static/ ./static
 COPY /svelte.config.js .
 COPY /tsconfig.json .
 COPY /vite.config.ts .
 
 RUN npm ci
-RUN npm run build
+RUN npm run build && find build .svelte-kit -name '*.map' -delete
 
 EXPOSE 3000
 
-CMD ["node", "--env-file=.env.docker", "/app/build"]
+# Runtime settings come from .env.docker via env_file in docker-compose.yml (not baked into the image)
+CMD ["node", "/app/build"]
