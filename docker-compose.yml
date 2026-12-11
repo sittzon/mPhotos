@@ -1,5 +1,5 @@
 services:
-  client:
+  mphotos:
     image: mphotos
     container_name: mPhotos
     build:
@@ -13,5 +13,5 @@ services:
     restart: unless-stopped
     volumes:
       # Map originals directory and directory for thumbnails to be created
-      - :/originals
-      - :/thumbs
+      - ./originals:/originals
+      - ./thumbs:/thumbs
