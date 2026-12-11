@@ -14,11 +14,24 @@ const videoExts = ['.mp4', '.mov'];
 // spawning hundreds of processes (and exhausting memory) on a large collection.
 const REPAIR_CONCURRENCY = 4;
 
+// An empty file is a leftover from an interrupted or failed job (older versions
+// wrote straight to the final path), so it counts as missing and is regenerated.
 const exists = (filename: string): Promise<boolean> =>
-    fs.stat(filename).then(() => true).catch(() => false);
+    fs.stat(filename).then(stat => stat.size > 0).catch(() => false);
 
 const buildMediaDir = (guid: string): string =>
     path.join(thumbsDir, guid.substring(0, 2), guid.substring(2, 4));
+
+// Temp files of jobs interrupted by a restart (see writeAtomically). Only checked
+// when something is about to be (re)generated, which is when such leftovers exist.
+async function removeStaleTempFiles(dir: string, guid: string): Promise<void> {
+    const names = await fs.readdir(dir).catch(() => [] as string[]);
+    for (const name of names) {
+        if (name.startsWith(guid) && name.endsWith('.tmp')) {
+            await fs.unlink(path.join(dir, name)).catch(() => { });
+        }
+    }
+}
 
 async function generateMediaNow(photoMeta: PhotoServerModel, force: boolean): Promise<void> {
     if (!photoMeta.width || !photoMeta.height) {
@@ -31,6 +44,16 @@ async function generateMediaNow(photoMeta: PhotoServerModel, force: boolean): Pr
     const dir = buildMediaDir(photoMeta.guid);
     await fs.mkdir(dir, { recursive: true });
 
+    let cleanedTempFiles = false;
+    const needs = async (filename: string): Promise<boolean> => {
+        if (!force && await exists(filename)) return false;
+        if (!cleanedTempFiles) {
+            cleanedTempFiles = true;
+            await removeStaleTempFiles(dir, photoMeta.guid);
+        }
+        return true;
+    };
+
     const isLiveVideo = photoMeta.type === 'live-photo-video';
     // A linked Live Photo video uses the still image as its poster, so it only
     // needs the loop clip. Unlinked live videos still need their own poster.
@@ -38,7 +61,7 @@ async function generateMediaNow(photoMeta: PhotoServerModel, force: boolean): Pr
 
     if (needsPoster) {
         const thumbPath = path.join(dir, photoMeta.guid + '.webp');
-        if (force || !(await exists(thumbPath))) {
+        if (await needs(thumbPath)) {
             const w = thumbnailSizeWidth;
             const h = Math.floor(photoMeta.height * (w / photoMeta.width));
             if (isVideo) {
@@ -49,7 +72,7 @@ async function generateMediaNow(photoMeta: PhotoServerModel, force: boolean): Pr
         }
 
         const mediumPath = path.join(dir, photoMeta.guid + '-medium.webp');
-        if (force || !(await exists(mediumPath))) {
+        if (await needs(mediumPath)) {
             const w = Math.min(photoMeta.width, mediumSizeWidth);
             const h = Math.floor(photoMeta.height * (w / photoMeta.width));
             if (isVideo) {
@@ -62,7 +85,7 @@ async function generateMediaNow(photoMeta: PhotoServerModel, force: boolean): Pr
 
     if (isLiveVideo) {
         const loopPath = path.join(dir, photoMeta.guid + '-loop.mp4');
-        if (force || !(await exists(loopPath))) {
+        if (await needs(loopPath)) {
             await generateVideoLoopClip(photoMeta.location, loopPath);
         }
     }

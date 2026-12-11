@@ -52,42 +52,49 @@ export async function getImageDimensions(input: Buffer | string, extension?: str
         if (!filePath) throw new Error('Video dimension extraction requires file path');
         return await getVideoDimensions(filePath);
     }
-    // Otherwise, treat as image
-    let imgBuffer: Buffer;
-    if (buffer) {
-        imgBuffer = buffer;
-    } else if (filePath) {
-        imgBuffer = await fs.readFile(filePath);
-    } else {
+    // Otherwise, treat as image. sharp reads only the header when given a path.
+    const source = buffer ?? filePath;
+    if (!source) {
         throw new Error('No buffer or file path provided for image dimension extraction');
     }
-    const img = sharp(imgBuffer).rotate();
-    const meta = await img.metadata();
-    return [meta.width ?? 0, meta.height ?? 0];
+    // metadata() reports the stored (unrotated) size; thumbnails are auto-rotated
+    // by EXIF orientation, so report the displayed size (portrait photos from
+    // cameras/phones are usually stored landscape with orientation 6 or 8).
+    const meta = await sharp(source).metadata();
+    if (meta.autoOrient) return [meta.autoOrient.width, meta.autoOrient.height];
+    const swap = (meta.orientation ?? 1) >= 5;
+    const width = meta.width ?? 0;
+    const height = meta.height ?? 0;
+    return swap ? [height, width] : [width, height];
 }
 
-// Helper to get video dimensions using ffprobe
+// Helper to get video dimensions using ffprobe. Returns the displayed size:
+// phones record portrait video as landscape frames plus a 90/270 degree
+// rotation, which ffmpeg applies when extracting posters and loop clips.
 export async function getVideoDimensions(filePath: string): Promise<[number, number]> {
     return new Promise((resolve, reject) => {
         const ffprobe = spawn('ffprobe', [
             '-v', 'error',
             '-select_streams', 'v:0',
-            '-show_entries', 'stream=width,height',
-            '-of', 'csv=p=0',
+            '-show_entries', 'stream=width,height:stream_side_data=rotation:stream_tags=rotate',
+            '-of', 'json',
             filePath
-        ]);
+        ], { stdio: ['ignore', 'pipe', 'ignore'] });
         let output = '';
         ffprobe.stdout.on('data', (data) => {
             output += data.toString();
         });
-        ffprobe.stderr.on('data', (data) => {
-            // Ignore ffprobe errors for missing metadata
-        });
-        ffprobe.on('close', (code) => {
-            const [width, height] = output.trim().split(',').map(Number);
-            if (width && height) {
-                resolve([width, height]);
-            } else {
+        ffprobe.on('close', () => {
+            try {
+                const stream = JSON.parse(output).streams?.[0];
+                const width = Number(stream?.width);
+                const height = Number(stream?.height);
+                if (!width || !height) throw new Error('missing width/height');
+                const sideRotation = stream.side_data_list?.find((d: { rotation?: number }) => d.rotation != null)?.rotation;
+                const rotation = Number(sideRotation ?? stream.tags?.rotate ?? 0);
+                const quarterTurn = Math.abs(Math.round(rotation)) % 180 === 90;
+                resolve(quarterTurn ? [height, width] : [width, height]);
+            } catch {
                 reject(new Error('Could not get video dimensions'));
             }
         });
@@ -127,33 +134,45 @@ export async function getVideoDuration(filePath: string): Promise<number> {
     });
 }
 
-// Helper to get video creation date using ffprobe
+// Helper to get video creation date using ffprobe.
+// iPhone videos carry com.apple.quicktime.creationdate: the local capture time
+// with offset (kept by trimmed/edited copies), which matches photo EXIF dates.
+// creation_time is UTC by spec, but many cameras write local time there, so it
+// is used as-is when it is the only date available.
 export async function getVideoDateTaken(filePath: string): Promise<string | null> {
     return new Promise((resolve, reject) => {
         const ffprobe = spawn('ffprobe', [
             '-v', 'error',
-            '-select_streams', 'v:0',
-            '-show_entries', 'stream_tags=creation_time',
-            '-of', 'default=noprint_wrappers=1:nokey=1',
+            '-show_entries', 'format_tags=com.apple.quicktime.creationdate,creation_time:stream_tags=creation_time',
+            '-of', 'json',
             filePath
-        ]);
+        ], { stdio: ['ignore', 'pipe', 'ignore'] });
         let output = '';
         ffprobe.stdout.on('data', (data) => {
             output += data.toString();
         });
-        ffprobe.stderr.on('data', (data) => {
-            // Ignore ffprobe errors for missing metadata
-        });
-        ffprobe.on('close', (code) => {
-            const dateStr = output.trim();
-            if (dateStr) {
-                // Format: 2023-04-11T10:34:30.000000Z
-                // Convert to YYYY-MM-DD HH:MM:SS
-                const formatted = dateStr.replace('T', ' ').replace(/\..*Z$/, '');
-                resolve(formatted);
-            } else {
-                resolve('error-no-date-found');
+        ffprobe.on('close', () => {
+            let candidates: unknown[] = [];
+            try {
+                const parsed = JSON.parse(output);
+                const formatTags = parsed.format?.tags ?? {};
+                candidates = [
+                    formatTags['com.apple.quicktime.creationdate'],
+                    formatTags.creation_time,
+                    ...(parsed.streams ?? []).map((st: { tags?: Record<string, string> }) => st.tags?.creation_time)
+                ];
+            } catch {
+                // No usable output: fall through to "no date".
             }
+            for (const value of candidates) {
+                // e.g. 2019-02-28T07:25:51+0100 or 2023-04-11T10:34:30.000000Z -> 2019-02-28 07:25:51
+                const match = typeof value === 'string' ? /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/.exec(value) : null;
+                if (match) {
+                    resolve(`${match[1]} ${match[2]}`);
+                    return;
+                }
+            }
+            resolve('error-no-date-found');
         });
         ffprobe.on('error', (err) => {
             reject(err);
@@ -223,6 +242,22 @@ export async function getFileContentHash(filePath: string): Promise<string> {
     return hash.digest('hex');
 }
 
+// Write generated media to a temp file next to the target and rename it into
+// place, so a failed or interrupted job (crash, redeploy) never leaves a partial
+// or empty file behind that the startup repair would then treat as complete.
+async function writeAtomically(outPath: string, write: (tmpPath: string) => Promise<unknown>): Promise<void> {
+    const tmpPath = `${outPath}.${crypto.randomUUID()}.tmp`;
+    try {
+        await write(tmpPath);
+        const stat = await fs.stat(tmpPath);
+        if (stat.size === 0) throw new Error('generated file is empty');
+        await fs.rename(tmpPath, outPath);
+    } catch (e) {
+        await fs.unlink(tmpPath).catch(() => { });
+        throw e;
+    }
+}
+
 // Resize and save as webp
 export async function generateThumbnailBytes(imagePath: string, w: number, h: number, outPath: string, quality = 80, isHeic: boolean = false): Promise<void> {
     try {
@@ -243,7 +278,8 @@ export async function generateThumbnailBytes(imagePath: string, w: number, h: nu
         const webFile = sharpBuffer
             .resize(w, h, { fit: 'inside' })
             .webp({ quality });
-        await webFile.toFile(outPath);
+        // The format is set by .webp(), not by the temp file's extension.
+        await writeAtomically(outPath, tmpPath => webFile.toFile(tmpPath));
     } catch (e) {
         // libvips messages can span several lines; keep one errors-file entry per line.
         const reason = (e instanceof Error ? e.message : String(e)).trim().replace(/\s*\n\s*/g, ' | ');
@@ -278,12 +314,15 @@ export async function generateVideoThumbnail(videoPath: string, outPath: string,
     const tmpFile = path.join(os.tmpdir(), `${crypto.randomUUID()}.png`);
 
     await new Promise<void>((resolve, reject) => {
+        // stdio ignored: nothing reads ffmpeg's output, and an unread pipe can fill
+        // up and stall the process.
         const ffmpeg = spawn('ffmpeg', [
+            '-nostdin',
             '-ss', String(timeSeconds),
             '-i', videoPath,
             '-frames:v', '1',
             tmpFile
-        ]);
+        ], { stdio: 'ignore' });
 
         ffmpeg.on('close', async (code) => {
             if (code === 0) {
@@ -293,10 +332,10 @@ export async function generateVideoThumbnail(videoPath: string, outPath: string,
                         reject(fail(new Error('ffmpeg exited 0 but no frame was produced')));
                         return;
                     }
-                    await sharp(tmpFile)
+                    await writeAtomically(outPath, tmpPath => sharp(tmpFile)
                         .resize(w, h, { fit: 'inside' })
                         .webp({ quality: 90 })
-                        .toFile(outPath);
+                        .toFile(tmpPath));
                     await fs.unlink(tmpFile);
                     resolve();
                 } catch (err) {
@@ -323,26 +362,31 @@ export async function generateVideoLoopClip(videoPath: string, outPath: string):
         return new Error(`Video loop generation failed for ${videoPath} -> ${outPath}: ${reason}`);
     };
 
-    return new Promise((resolve, reject) => {
-        const ffmpeg = spawn('ffmpeg', [
-            '-i', videoPath,
-            '-vf', 'scale=240:-2',
-            '-c:v', 'libx264',
-            '-crf', '30',
-            '-preset', 'ultrafast',
-            '-an',
-            '-movflags', '+faststart',
-            outPath
-        ]);
-        ffmpeg.on('close', (code) => {
-            if (code === 0) {
-                resolve();
-            } else {
-                reject(fail(new Error(`ffmpeg exited with code ${code}`)));
-            }
-        });
-        ffmpeg.on('error', (err) => {
-            reject(fail(err));
-        });
-    });
+    try {
+        await writeAtomically(outPath, tmpPath => new Promise<void>((resolve, reject) => {
+            const ffmpeg = spawn('ffmpeg', [
+                '-nostdin',
+                '-i', videoPath,
+                '-vf', 'scale=240:-2',
+                '-c:v', 'libx264',
+                '-crf', '30',
+                '-preset', 'ultrafast',
+                '-an',
+                '-movflags', '+faststart',
+                // The temp name has no .mp4 extension, so name the muxer explicitly.
+                '-f', 'mp4',
+                tmpPath
+            ], { stdio: 'ignore' });
+            ffmpeg.on('close', (code) => {
+                if (code === 0) {
+                    resolve();
+                } else {
+                    reject(new Error(`ffmpeg exited with code ${code}`));
+                }
+            });
+            ffmpeg.on('error', reject);
+        }));
+    } catch (e) {
+        throw fail(e);
+    }
 }

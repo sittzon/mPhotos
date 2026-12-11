@@ -66,15 +66,50 @@
 
     let blobUrlCache: Record<string, string> = {};
     let preloadingBlobs: Set<string> = new Set();
+    // Loop clips are kept as blob URLs so they replay without refetching. Bound the
+    // cache (least recently used first out) so a long scroll session does not keep
+    // every clip in memory; clips of the rows on screen are never evicted.
+    const MAX_BLOB_URLS = 60;
+    let blobUrlOrder: string[] = [];        // least recently used first
+    let visibleBlobGuids: Set<string> = new Set();
+
+    function touchBlobUrl(guid: string) {
+        blobUrlOrder = blobUrlOrder.filter(g => g !== guid);
+        blobUrlOrder.push(guid);
+    }
+
+    function trimBlobUrlCache() {
+        if (blobUrlOrder.length <= MAX_BLOB_URLS) return;
+        const next = { ...blobUrlCache };
+        const keep: string[] = [];
+        let excess = blobUrlOrder.length - MAX_BLOB_URLS;
+        for (const guid of blobUrlOrder) {
+            if (excess > 0 && !visibleBlobGuids.has(guid)) {
+                URL.revokeObjectURL(next[guid]);
+                delete next[guid];
+                excess--;
+            } else {
+                keep.push(guid);
+            }
+        }
+        blobUrlOrder = keep;
+        blobUrlCache = next;
+    }
 
     async function preloadBlobUrl(guid: string) {
-        if (blobUrlCache[guid] || preloadingBlobs.has(guid)) return;
+        if (blobUrlCache[guid]) {
+            touchBlobUrl(guid);
+            return;
+        }
+        if (preloadingBlobs.has(guid)) return;
         preloadingBlobs.add(guid);
         try {
             const resp = await fetch(`api/video/${guid}/loop`);
             if (!resp.ok) return;
             const blob = await resp.blob();
             blobUrlCache = { ...blobUrlCache, [guid]: URL.createObjectURL(blob) };
+            touchBlobUrl(guid);
+            trimBlobUrlCache();
         } catch {
             // preload failed, will use fallback
         } finally {
@@ -202,11 +237,13 @@
     const getCookie = (name: string) => {
         return document.cookie
             .split('; ')
-            .find(row => row.startsWith(name))?.split('=')[1]
+            .find(row => row.startsWith(name + '='))?.split('=')[1]
     }
 
+    // Persist settings for a year; without max-age these were session cookies and
+    // were lost whenever the browser was closed.
     const setCookie = (key: string, value: string) => {
-        document.cookie = key + '=' + value;
+        document.cookie = `${key}=${value}; path=/; max-age=31536000; SameSite=Lax`;
     }
 
     // Resets fadeout animation on element
@@ -395,17 +432,20 @@
     function onScrollSettled(start: number, end: number) {
         isScrolling = false;
         const visible: string[] = [];
+        const visibleSidecars: string[] = [];
         for (let i = start; i < end; i++) {
             const row = chunkedPhotos[i];
             if (row) {
                 for (const photo of row) {
                     if (photo?.sidecarGuid) {
                         visible.push(photo.guid);
-                        preloadBlobUrl(photo.sidecarGuid);
+                        visibleSidecars.push(photo.sidecarGuid);
                     }
                 }
             }
         }
+        visibleBlobGuids = new Set(visibleSidecars);
+        visibleSidecars.forEach(guid => preloadBlobUrl(guid));
         const oldPlaying = activePlayingVideoGuids;
         const newPlaying = visible.slice(0, 5);
         activePlayingVideoGuids = newPlaying;
@@ -791,7 +831,7 @@
                     libraryHighlighted = true;
                     favoritesHighlighted = false;
                     trashHighlighted = false;
-                    setFilters(true, true, false, false, false, false);
+                    setFilters(true, true, false, false, true, false);
                     refreshMetadata('filters'); }} 
                     aria-label="Show all photos and videos">
             </button>
@@ -802,7 +842,7 @@
                     libraryHighlighted = false;
                     favoritesHighlighted = true;
                     trashHighlighted = false;
-                    setFilters(true, true, true, false, false, false);
+                    setFilters(true, true, true, false, true, false);
                     refreshMetadata('filters'); }}
                     aria-label="Show favorite photos and videos">
             </button>

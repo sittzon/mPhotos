@@ -25,6 +25,21 @@ export function withIngestionLock<T>(operation: () => Promise<T>): Promise<T> {
     return result;
 }
 
+// Serialize read-modify-write cycles on one file (favorites/trash toggles), so two
+// quick toggles cannot both read the old list and the second write drop the first.
+const fileLocks = new Map<string, Promise<unknown>>();
+
+export function withFileLock<T>(filename: string, operation: () => Promise<T>): Promise<T> {
+    const previous = fileLocks.get(filename) ?? Promise.resolve();
+    const result = previous.then(operation, operation);
+    const tail = result.then(() => undefined, () => undefined);
+    fileLocks.set(filename, tail);
+    tail.then(() => {
+        if (fileLocks.get(filename) === tail) fileLocks.delete(filename);
+    });
+    return result;
+}
+
 // Write JSON through a temporary file + rename so a crash or a concurrent reader
 // can never observe a half-written metadata/favorites/trash file.
 export async function writeJsonAtomic(filename: string, data: unknown): Promise<void> {

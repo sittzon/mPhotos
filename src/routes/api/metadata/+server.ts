@@ -113,7 +113,8 @@ const loadPhotosInternal = async (): Promise<void> => {
         console.log(`Indexing ${photoLocsToIndex.length} new photos/videos`);
     }
 
-    const photosToIndex = originalPhotos.filter(x => photoLocsToIndex.includes(x.fullName));
+    const photoLocsToIndexSet = new Set(photoLocsToIndex);
+    const photosToIndex = originalPhotos.filter(x => photoLocsToIndexSet.has(x.fullName));
 
     // Order by photos first, videos second. This is important for Live Photo
     // detection: the still image must already be in photoMetadata when its video
@@ -130,7 +131,6 @@ const loadPhotosInternal = async (): Promise<void> => {
     for (const fileInfo of photosToIndex) {
         console.debug(`Indexing: ${fileInfo.fullName}`);
         try {
-            let bytes: Buffer;
             let width: number = 0;
             let height: number = 0;
             let dateTaken: string = 'unknown';
@@ -170,8 +170,7 @@ const loadPhotosInternal = async (): Promise<void> => {
                     type = (lengthSeconds < 4) ? 'short-video' : 'video';
                 }
             } else {
-                bytes = await fs.readFile(fileInfo.fullName);
-                [width, height] = await getImageDimensions(bytes);
+                [width, height] = await getImageDimensions(fileInfo.fullName);
                 dateTaken = await getDateTakenFromPath(fileInfo.fullName) as string;
             }
 
