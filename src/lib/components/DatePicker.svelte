@@ -1,193 +1,213 @@
 <script lang="ts">
-    import { onMount } from 'svelte';
+    import { onMount, onDestroy, tick, createEventDispatcher } from 'svelte';
     import type { DateIndexEntry } from "$api";
-    import { createEventDispatcher } from 'svelte';
-    import { cubicOut } from 'svelte/easing';
+    import { unfold } from '$lib/transitions';
 
     export let dateIndex: Array<DateIndexEntry> = [];
     export let photoIndex: number = 0;
+    export let total: number = 0;
     export let closeFromParent: boolean = false;
 
-    $: if (closeFromParent) {
-        isDatePickerOpen = false;
-     }
-
-    let isDatePickerOpen: boolean = false;
-    const months = [ "January", "February", "March", "April", "May", "June", 
-           "July", "August", "September", "October", "November", "December" ];
     const dispatch = createEventDispatcher();
     const errorNoDateFound = 'error-no-date-found';
+    const months = [ "January", "February", "March", "April", "May", "June",
+           "July", "August", "September", "October", "November", "December" ];
+    const countFormat = new Intl.NumberFormat('sv-SE');
 
-    onMount(() => {
-        document.addEventListener('click', handleDatePickerToggleOpen);
-    });
+    let container: HTMLElement;
+    let list: HTMLElement;
+    let isOpen: boolean = false;
 
-    const handleDatePickerToggleOpen = (e: Event) => {
-        const target = e.target as HTMLElement;
-        if (target.closest('#datepicker')) {
-            isDatePickerOpen = !isDatePickerOpen;
-            setTimeout(() => {
-                const target = document.getElementsByClassName("selected-date").item(0);
-                target?.scrollIntoView({ behavior: "smooth", block: "center" });
-            }, 300);
-        } else {
-            isDatePickerOpen = false;
+    $: if (closeFromParent) isOpen = false;
+
+    interface MonthEntry { index: number; key: string; label: string; }
+    interface YearGroup { year: string; months: MonthEntry[]; }
+
+    const monthKey = (dateTaken: string | null | undefined): string =>
+        !dateTaken || dateTaken === errorNoDateFound ? errorNoDateFound : dateTaken.substring(0, 7);
+
+    const monthLabel = (dateTaken: string | null | undefined): string => {
+        if (!dateTaken || dateTaken === errorNoDateFound) return 'No date';
+        return `${months[+dateTaken.split('-')[1] - 1]} ${dateTaken.split('-')[0]}`;
+    };
+
+    // Months grouped under their year, in the order the list is sorted in
+    $: groups = dateIndex.reduce((acc: YearGroup[], entry) => {
+        const key = monthKey(entry.dateTaken);
+        const year = key === errorNoDateFound ? 'No date' : key.substring(0, 4);
+        const label = key === errorNoDateFound ? 'No date' : months[+key.substring(5, 7) - 1];
+        let group = acc[acc.length - 1];
+        if (!group || group.year !== year) {
+            group = { year, months: [] };
+            acc.push(group);
         }
-    }
+        group.months.push({ index: entry.index, key, label });
+        return acc;
+    }, []);
 
-    const getDateFormattedShort = (dateTaken: string | null | undefined) => {
-        if (dateTaken == null) {
-            return "No date";
-        }
-        
-        if (errorNoDateFound == dateTaken)
-        {
-            return errorNoDateFound;
-        }
-
-        // -1 because 0-index months array
-        const currentMonth = +dateTaken.split('-')[1] - 1;
-        const currentYear = +dateTaken.split('-')[0];
-        return months[currentMonth] + ' ' + currentYear;
-    }
-
-    // Date label for the photo currently shown in the middle of the list.
-    // Derived from the compact month index so it also works for ranges
-    // whose photos have not been downloaded yet. Takes its inputs as
-    // arguments so the reactive statement below tracks them.
-    const getCurrentDateFormattedShort = (photoIdx: number, idx: DateIndexEntry[]) => {
-        if (idx.length === 0) {
-            return getDateFormattedShort(null);
-        }
+    // The month entry covering the photo in the middle of the screen.
+    // Takes its inputs as arguments so the reactive statement tracks them.
+    const findCurrent = (photoIdx: number, idx: DateIndexEntry[]): DateIndexEntry | null => {
+        if (idx.length === 0) return null;
         let entry = idx[0];
         for (let i = 1; i < idx.length; i++) {
             if (idx[i].index > photoIdx) break;
             entry = idx[i];
         }
-        return getDateFormattedShort(entry.dateTaken);
-    }
+        return entry;
+    };
+    $: current = findCurrent(photoIndex, dateIndex);
+    $: currentKey = monthKey(current?.dateTaken);
+    $: currentLabel = current ? monthLabel(current.dateTaken) : '';
 
-    // Recompute the label when the scroll position or the date index changes
-    // (Svelte does not track variables used inside a called function)
-    $: currentDateString = getCurrentDateFormattedShort(photoIndex, dateIndex);
-    
-    // Custom transition that handles both size and position
-    function slideAndResizeSequential(node: HTMLElement, { duration = 400, easing = cubicOut } = {}) {
-        const style = getComputedStyle(node);
-        const height = parseFloat(style.height);
-        const width = parseFloat(style.width);
-        const opacity = +style.opacity;
+    const toggle = async () => {
+        isOpen = !isOpen;
+        if (isOpen) {
+            await tick();
+            centerSelected();
+        }
+    };
 
-        return {
-            duration,
-            css: (t: number) => {
-                // detect if we're entering (t increasing) or leaving (t decreasing)
-                const isEntering = t > 0.5; // crude but effective check for visual direction
+    // Center the current month in the list. Computed from the list's final
+    // height, since it is still unfolding (and has no height yet) at this point.
+    const centerSelected = () => {
+        const selected = list?.querySelector('.selected') as HTMLElement | null;
+        if (!list || !selected) return;
+        const finalHeight = Math.min(list.scrollHeight, parseFloat(getComputedStyle(list).maxHeight) || list.scrollHeight);
+        const top = selected.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+        list.scrollTop = Math.max(0, top - finalHeight / 2 + selected.offsetHeight / 2);
+    };
 
-                let widthProgress = 0, heightProgress = 0;
+    const choose = (index: number) => {
+        dispatch('setScroll', index);
+        isOpen = false;
+    };
 
-                if (t >= 0 && t <= 1) {
-                    if (isEntering) {
-                        // entering (0 → 1): width first, then height
-                        widthProgress = t < 0.5 ? easing(t * 2) : 1;
-                        heightProgress = t < 0.5 ? 0 : easing((t - 0.5) * 2);
-                    } else {
-                        // leaving (1 → 0): height first, then width
-                        const reversedT = 1 - t;
-                        heightProgress = reversedT < 0.5 ? easing(1 - reversedT * 2) : 0;
-                        widthProgress = reversedT < 0.5 ? 1 : easing(1 - (reversedT - 0.5) * 2);
-                    }
-                }
+    const handleDocumentClick = (e: Event) => {
+        if (isOpen && container && !container.contains(e.target as Node)) isOpen = false;
+    };
+    const handleKeydown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') isOpen = false;
+    };
 
-                return `
-                    opacity: ${t * opacity};
-                    transform: translateY(${(1 - t) * -5}px);
-                    width: ${widthProgress * width}px;
-                    height: ${heightProgress * height}px;
-                `;
-            }
-        };
-    }
+    onMount(() => {
+        document.addEventListener('click', handleDocumentClick);
+        document.addEventListener('keydown', handleKeydown);
+    });
+    onDestroy(() => {
+        if (typeof document === 'undefined') return;
+        document.removeEventListener('click', handleDocumentClick);
+        document.removeEventListener('keydown', handleKeydown);
+    });
 </script>
 
-<button id="datepicker" class="text-rounded-corners current-date">
-    {#if !isDatePickerOpen}
-        <div transition:slideAndResizeSequential={{duration: 300}}>{currentDateString}</div>
-    {:else}
-        <ul id="datelist" class="full-height" transition:slideAndResizeSequential={{duration: 300}}>
-            {#each dateIndex as entry (entry.index)}
-                <li>
-                    <button class={getDateFormattedShort(entry.dateTaken) == currentDateString ? "selected-date" : ""}
-                            on:click={() => dispatch("setScroll", entry.index)}>
-                        {getDateFormattedShort(entry.dateTaken)}
-                    </button>
-                </li>
+<div id="datepicker" bind:this={container}>
+    <button class="current glass" on:click={toggle} aria-expanded={isOpen} aria-label="Jump to month">
+        <span class="label">
+            <span class="month">{currentLabel || 'No photos'}</span>
+            <span class="count">{countFormat.format(total)}</span>
+        </span>
+    </button>
+
+    {#if isOpen}
+        <div class="list glass" bind:this={list} in:unfold out:unfold={{ out: true, duration: 220 }}>
+            {#each groups as group (group.year)}
+                <!-- One container per year, so its sticky heading is pushed away by the next one -->
+                <div class="year-group">
+                    <div class="year">{group.year}</div>
+                    {#each group.months as m (m.index)}
+                        <button class="month-item" class:selected={m.key === currentKey} on:click={() => choose(m.index)}>
+                            {m.label}
+                        </button>
+                    {/each}
+                </div>
             {/each}
-        </ul>
+        </div>
     {/if}
-</button>
+</div>
 
 <style>
     #datepicker {
-        cursor: pointer;
-        font-size: 18px; 
-        left: 10px; 
-        top: max(70px, calc(var(--safe-top) + 30px));
-        text-align: center;
-        color: darkslategray;
-        align-items: center;
-        box-shadow: 1px 1px 5px rgba(0, 0, 0, 0.9);
-        z-index: 1;
-        border: 1px solid white;
-    }
-
-    #datepicker div {
-        padding: 0 8px;
-        width: fit-content;
-    }
-    
-    button {
-        overflow: hidden;
-        color: black;
-        background: none;
-        border: none;
-        padding: 0;
-    }
-    
-    .full-height {
-        max-height: 50dvh;
-    }
-    
-    .selected-date {
-        font-weight: bold;
-    }
-    
-    ul {
-        border-radius: 12px;
-        background-color: rgba(255,255,255,0.8);
-        max-height: 100%; 
-        margin: 0;
-        list-style: none;
-        list-style-type: none;
-        text-align: right;
-        padding: 0px 3px 0px 3px;
-        text-align: right;
-        overflow-y: auto;
-    }
-
-    
-    li {
-        margin: 4px 0;
-    }
-
-    .text-rounded-corners {
-        background-color: rgba(255,255,255,0.7);
-        width: fit-content;
-        border-radius: 12px;
-        margin: 0;
-    }
-
-    .current-date {
         position: fixed;
+        top: max(16px, calc(var(--safe-top) + 10px));
+        left: 12px;
+        z-index: 3;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+    }
+
+    /* Centered in the pill; the inner label keeps month and count on one baseline */
+    .current {
+        display: flex;
+        align-items: center;
+        height: 40px;
+        padding: 0 16px;
+        border-radius: 20px;
+        cursor: pointer;
+        transition: background-color 140ms var(--ease-out);
+    }
+    .current:hover { background: var(--glass-bg-strong); }
+
+    .label {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 10px;
+        line-height: 1.2;
+    }
+
+    .month {
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+    }
+
+    .count {
+        font-size: 13px;
+        color: var(--glass-muted);
+        font-variant-numeric: tabular-nums;
+    }
+
+    .list {
+        width: 200px;
+        max-height: min(60dvh, 520px);
+        overflow-y: auto;
+        border-radius: 16px;
+        padding: 0 4px 6px;
+        background: var(--glass-bg-strong);
+        overscroll-behavior: contain;
+    }
+
+    /* Year headings stay visible while scrolling through their months */
+    .year {
+        position: sticky;
+        top: 0;
+        padding: 10px 12px 4px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--glass-muted);
+        font-variant-numeric: tabular-nums;
+        z-index: 1;
+        background: rgb(36, 36, 40);
+    }
+
+    .month-item {
+        display: block;
+        width: 100%;
+        padding: 7px 12px;
+        border: none;
+        border-radius: 10px;
+        background: none;
+        color: var(--glass-fg);
+        font-size: 15px;
+        text-align: left;
+        cursor: pointer;
+        transition: background-color 120ms var(--ease-out);
+    }
+    .month-item:hover { background: var(--glass-hover); }
+    .month-item.selected {
+        background: var(--glass-active);
+        font-weight: 600;
     }
 </style>

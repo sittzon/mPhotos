@@ -120,13 +120,16 @@
     let libraryHighlighted: boolean = true;
     let favoritesHighlighted: boolean = false;
     let trashHighlighted: boolean = false;
+    // Position of the sliding highlight in the bottom bar
+    $: activeView = trashHighlighted ? 2 : favoritesHighlighted ? 1 : 0;
 
     const months = [ "January", "February", "March", "April", "May", "June", 
            "July", "August", "September", "October", "November", "December" ];
 
     onMount(async () =>
     {
-        windowHeight = window.outerHeight;
+        // outerHeight can be 0 while a tab loads in the background; fall back to innerHeight
+        windowHeight = window.outerHeight || window.innerHeight;
 
         // Read and set options from cookies
         const tempChunkSize = getCookie('mphotos-zoomLevel');
@@ -473,9 +476,7 @@
         cancelScrollDebounce();
         scrollDebounceTimer = setTimeout(() => onScrollSettled(start, end), 100);
 
-        const middlePhotoRow = start + Math.floor((end - start) / 2);
-        const photoIndex = middlePhotoRow * chunkSize;
-        datepickerIndex = photoIndex;
+        const middlePhotoRow = updateDatePickerIndex(start + Math.floor((end - start) / 2));
         const tempScrollIndex = getCookie('mphotos-scrollToIndex');
         if (tempScrollIndex && +tempScrollIndex === middlePhotoRow) {
             fetchVisibleRanges(start, end);
@@ -497,6 +498,29 @@
         }
     }
 
+    // The row at the vertical middle of the screen. The rendered range from the
+    // virtual list includes off-screen rows, so its middle is not the visual middle.
+    const rowAtViewportMiddle = (fallback: number): number => {
+        const el = document.querySelector('.virtual-list-wrapper') as HTMLElement | null;
+        if (!el || rowHeights.length === 0) return fallback;
+        const target = el.scrollTop + window.innerHeight / 2;
+        let y = 0;
+        for (let i = 0; i < rowHeights.length; i++) {
+            y += rowHeights[i];
+            if (y > target) return i;
+        }
+        return rowHeights.length - 1;
+    };
+
+    // Point the date picker at the middle row. Row 0 is the empty spacer row at the
+    // top, photos start at row 1. Uses the row's last photo: after jumping to a
+    // month, its first photo can share a row with the end of the previous month.
+    const updateDatePickerIndex = (fallbackRow: number): number => {
+        const middleRow = rowAtViewportMiddle(fallbackRow);
+        datepickerIndex = Math.max(0, Math.min(totalPhotos - 1, Math.max(0, middleRow - 1) * chunkSize + chunkSize - 1));
+        return middleRow;
+    };
+
     // Tracks the actual scroll position of the virtual list. Uses the capture phase
     // because the library does not emit its afterScroll event for programmatic scrolls,
     // and scroll events themselves do not bubble.
@@ -504,6 +528,7 @@
         const target = e.target as HTMLElement | null;
         if (target && target.classList && target.classList.contains('virtual-list-wrapper')) {
             currentScrollOffset = target.scrollTop;
+            updateDatePickerIndex(currentStartPhotoIndex);
         }
     };
 
@@ -658,7 +683,7 @@
     // Scroll to a photo index (used by the date picker). The range containing the
     // photo is downloaded (if not already) and the heights are updated along the way.
     const jumpToPhotoIndex = (photoIndex: number) => {
-        const row = Math.floor(Math.max(0, photoIndex) / chunkSize);
+        const row = Math.floor(Math.max(0, photoIndex) / chunkSize) + 1; // +1: spacer row
         scrollToIndex = row;
         ensureRangesForPhotos(photoIndex, photoIndex, 1).finally(() => {
             setTimeout(() => { scrollToIndex = undefined; }, 300);
@@ -742,17 +767,15 @@
 <DatePicker 
     dateIndex={dateIndex} 
     photoIndex={datepickerIndex} 
+    total={totalPhotos}
     on:setScroll={(e) => {jumpToPhotoIndex(e.detail)}}
     closeFromParent={closeAllModalsFromParent}
 />
-<div class="text-rounded-corners nr-of-photos">
-    <p>{totalPhotos}</p>
-</div>
 
 <div id="virtual-list-wrapper">
     {#if chunkedPhotos.length === 0}
-        <div class="text-rounded-corners no-photos-available">
-            <p>No photos available</p>
+        <div class="no-photos-available glass">
+            <p>{trashHighlighted ? 'Trash is empty' : favoritesHighlighted ? 'No favorites yet' : 'No photos match this filter'}</p>
         </div>
     {:else}
     <div id="virtual-list-container">
@@ -823,44 +846,39 @@
     {/if}
 </div>
 
-<div class="bottom-bar">
-    <div>
-        <div>
-            <button id="library-button" class="interface {!libraryHighlighted? 'opacity-down' : ''}" 
-                on:click={() => {
-                    libraryHighlighted = true;
-                    favoritesHighlighted = false;
-                    trashHighlighted = false;
-                    setFilters(true, true, false, false, true, false);
-                    refreshMetadata('filters'); }} 
-                    aria-label="Show all photos and videos">
-            </button>
-        </div>
-        <div>
-            <button id="favorites-button" class="interface {!favoritesHighlighted? 'opacity-down' : ''}" 
-                on:click={() => {
-                    libraryHighlighted = false;
-                    favoritesHighlighted = true;
-                    trashHighlighted = false;
-                    setFilters(true, true, true, false, true, false);
-                    refreshMetadata('filters'); }}
-                    aria-label="Show favorite photos and videos">
-            </button>
-        </div>
-        <div>
-            <button id="deleted-button" class="interface {!trashHighlighted? 'opacity-down' : ''}" 
-                on:click={() => { 
-                    libraryHighlighted = false;
-                    favoritesHighlighted = false;
-                    trashHighlighted = true;
-                    setFilters(false, false, false, false, false, true);
-                    refreshMetadata('filters'); 
-                    }}
-                    aria-label="Show photos in trash, to be deleted">
-            </button>
-        </div>
-    </div>
-</div>
+<nav class="bottom-bar glass" aria-label="Views" style="--active: {activeView}">
+    <span class="indicator" aria-hidden="true"></span>
+    <button class="view-button" class:active={libraryHighlighted} aria-pressed={libraryHighlighted}
+        on:click={() => {
+            libraryHighlighted = true;
+            favoritesHighlighted = false;
+            trashHighlighted = false;
+            setFilters(true, true, false, false, true, false);
+            refreshMetadata('filters'); }}
+        aria-label="Library">
+        <span class="view-icon glass-icon" style="--icon: url('/library.svg')"></span>
+    </button>
+    <button class="view-button" class:active={favoritesHighlighted} aria-pressed={favoritesHighlighted}
+        on:click={() => {
+            libraryHighlighted = false;
+            favoritesHighlighted = true;
+            trashHighlighted = false;
+            setFilters(true, true, true, false, true, false);
+            refreshMetadata('filters'); }}
+        aria-label="Favorites">
+        <span class="view-icon glass-icon" style="--icon: url('/favorite.svg')"></span>
+    </button>
+    <button class="view-button" class:active={trashHighlighted} aria-pressed={trashHighlighted}
+        on:click={() => { 
+            libraryHighlighted = false;
+            favoritesHighlighted = false;
+            trashHighlighted = true;
+            setFilters(false, false, false, false, false, true);
+            refreshMetadata('filters'); }}
+        aria-label="Trash">
+        <span class="view-icon glass-icon" style="--icon: url('/deleted.svg')"></span>
+    </button>
+</nav>
 
 <style>
     .bg-black {
@@ -886,24 +904,18 @@
         right: 0;
     }
 
-    .text-rounded-corners {
-        box-shadow: 1px 1px 5px rgba(0, 0, 0, 0.9);
-        background-color: rgba(255,255,255,0.7);
-        color: darkslategray;
-        width: fit-content;
-        border-radius: 12px;
-        padding: 0 3px 0 3px;
-    }
-    
     .video-duration-overlay {
         position: absolute;
         right: 2px;
         bottom: 2px;
-        background: rgba(0,0,0,0.3);
+        background: rgba(0,0,0,0.45);
         color: #fff;
-        font-size: 0.7em;
-        padding: 2px 2px;
-        border-radius: 4px;
+        font-family: var(--font-ui);
+        font-size: 11px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        padding: 1px 5px;
+        border-radius: 6px;
         z-index: 3;
         pointer-events: none;
     }
@@ -935,59 +947,65 @@
         height: var(--row-height);
     }
 
-    .nr-of-photos {
-        position: fixed;
-        left: 10px;
-        top: max(105px, calc(var(--safe-top) + 65px)); 
-        height: 25px;
-        padding: 0 5px 0 5px;
-    }
-
     .no-photos-available {
         position: absolute;
         top: 50%;
         left: 50%;
-        right: 50%;
-        width: 180px;
-        height: 25px;
         transform: translate(-50%, -50%);
+        padding: 10px 18px;
+        border-radius: 14px;
+        font-size: 15px;
         text-align: center;
     }
+    .no-photos-available p { margin: 0; }
 
-    .interface {
-        box-shadow: 1px 1px 5px rgba(0, 0, 0, 0.9);
-        border-radius: 12px;
-    }
-    
+    /* Three views in one pill; the highlight slides to the active one */
     .bottom-bar {
         position: fixed;
-        bottom: 0;
-        left: 0;
-        right: 0;
-        height: 80px;
+        left: 50%;
+        bottom: max(16px, calc(env(safe-area-inset-bottom, 0px) + 6px));
+        transform: translateX(-50%);
+        display: grid;
+        grid-template-columns: repeat(3, 56px);
+        padding: 4px;
+        border-radius: 26px;
+        z-index: 2;
     }
 
-    .bottom-bar div {
-        display: flex; 
-        justify-content: center; 
-        align-items: center; 
-        height: 100%;
+    .indicator {
+        position: absolute;
+        top: 4px;
+        left: 4px;
+        width: 56px;
+        height: 44px;
+        border-radius: 22px;
+        background: var(--glass-active);
+        transform: translateX(calc(var(--active) * 56px));
+        transition: transform 220ms var(--ease-out);
     }
 
-    .bottom-bar div div {
-        background-color: rgba(255,255,255,0.7);
-        border-radius: 12px;
-        height: 48px;
-        width: 48px;
-        margin: 0 15px 0 15px;
+    .view-button {
+        position: relative;
+        height: 44px;
+        border: none;
+        border-radius: 22px;
+        background: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
     }
-    
-    .bottom-bar div button {
-        height: 48px;
-        width: 48px;
-        border: 1px solid white;
-        color: black;
+
+    .view-icon {
+        width: 24px;
+        height: 24px;
+        background: var(--icon) no-repeat center / contain;
+        opacity: 0.6;
+        transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
     }
+    .view-button:hover .view-icon { opacity: 0.85; }
+    .view-button.active .view-icon { opacity: 1; }
+    .view-button:active .view-icon { transform: scale(0.9); }
 
     .favorite-icon {
         background: url('/favorite-checked.svg') no-repeat center;
@@ -998,25 +1016,6 @@
         bottom: auto;
         width: 20px;
         height: 20px;
-    }
-
-    #library-button {
-        background: url('/library.svg') no-repeat center;
-        background-size: contain;
-    }
-
-    #favorites-button {
-        background: url('/favorite.svg') no-repeat center;
-        background-size: contain;
-    }
-
-    #deleted-button {
-        background: url('/deleted.svg') no-repeat center;
-        background-size: contain;
-    }
-
-    .opacity-down {
-        opacity: 0.2;
     }
 
 </style>

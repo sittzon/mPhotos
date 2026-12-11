@@ -502,14 +502,14 @@
 
 <div id="slider" on:touchstart={onTouchStart} on:touchmove={onTouchMove} on:touchend={onTouchEnd} role="navigation">
   {#if scale <= 1 && !isVideoPlaying}
-    <button class="arrow left fadeout" on:click={prev} >‹</button>
-    <button class="arrow right fadeout" on:click={next} >›</button>
+    <button class="arrow left glass fadeout" on:click={prev} aria-label="Previous"><span class="arrow-glyph"></span></button>
+    <button class="arrow right glass fadeout" on:click={next} aria-label="Next"><span class="arrow-glyph"></span></button>
     
-    <div class="text-rounded-corners date fadeout5s" style="opacity:{slideshowOpacity};">
+    <div class="glass date fadeout5s" style="opacity:{slideshowOpacity};">
       <p>{getDateFormattedLong(currentPhoto)}</p>
     </div>
   {:else if scale <= 1}
-    <button class="close-button fadeout" on:click={() => { resetSlider(); closeModal(); }}>✖</button>
+    <button class="close-button glass fadeout" on:click={() => { resetSlider(); closeModal(); }} aria-label="Close"><span class="close-glyph"></span></button>
   {/if}
     <div class="slideshow" style="opacity:{slideshowOpacity};">
       {#each preloadIndexes as photoIdx, i (photoIdx)}
@@ -579,14 +579,12 @@
     </div>
   {#if !isVideoPlaying}
     <div class="icon-row fadeout">
-      <div class="icon-wrapper">
+      <div class="icon-pill glass">
         <button 
           class="icon-btn {currentPhoto?.isFavorite ? 'fav-on' : 'fav-off'}" 
           on:click={() => setCurrentAsFavorite()}
           aria-label={currentPhoto?.isFavorite ? "Unmark as favorite" : "Mark as favorite"}>
         </button>
-      </div>
-      <div class="icon-wrapper">
         <button 
           class="icon-btn {currentPhoto?.isTrash ? 'trash-on' : 'trash-off'}" 
           on:click={() => setCurrentToTrash()}
@@ -596,7 +594,7 @@
     </div>
   {/if}
   {#if isDetailsShown && !isVideoPlaying && currentPhoto}
-    <div class="text-rounded-corners details" transition:slide={{duration: 200}}>
+    <div class="glass details" transition:slide={{duration: 160}}>
       <div>
         <b>Name:</b>
         <p>{currentPhoto.name}</p>
@@ -635,10 +633,10 @@
   }
 
   button {
-      color: black;
+      color: var(--glass-fg);
       background: none;
       padding: 0;
-      border: 1px solid white;
+      border: none;
   }
 
   .slideshow {
@@ -672,44 +670,60 @@
     transition: transform 0.2s cubic-bezier(0.22, 0.61, 0.36, 1);
   }
 
-  .arrow {
-    box-shadow: 1px 1px 5px rgba(0, 0, 0, 0.9);
+  .arrow,
+  .close-button {
     position: absolute;
     z-index: 20;
-    top: 50%;
-    transform: translateY(-50%);
-    background: rgba(255,255,255,0.6);
+    width: 40px;
+    height: 40px;
     border-radius: 50%;
-    width: 32px;
-    height: 32px;
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     user-select: none;
-    font-size: 20px;
+    transition: background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+  .arrow:hover,
+  .close-button:hover { background: var(--glass-bg-strong); }
+  .arrow:active,
+  .close-button:active { transform: scale(0.92); }
+  .arrow { top: 50%; margin-top: -20px; }
+  .arrow.left { left: 12px; }
+  .arrow.right { right: 12px; }
+  .close-button {
+    top: max(16px, calc(var(--safe-top) + 10px));
+    right: 12px;
   }
 
-  .arrow.left { left: 8px; }
-  .arrow.right { right: 8px; }
-  .close-button {
-    box-shadow: 1px 1px 5px rgba(0, 0, 0, 0.9);
-    position: absolute;
-    z-index: 20;
-    top: max(76px, calc(var(--safe-top) + 36px));
-    right: 16px;
-    background: rgba(255,255,255,0.6);
-    border-radius: 50%;
-    width: 32px;
-    height: 32px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    user-select: none;
-    font-size: 20px;
+  .arrow-glyph {
+    width: 9px;
+    height: 9px;
+    border-left: 2px solid var(--glass-fg);
+    border-bottom: 2px solid var(--glass-fg);
   }
-  
+  .arrow.left .arrow-glyph { transform: translateX(2px) rotate(45deg); }
+  .arrow.right .arrow-glyph { transform: translateX(-2px) rotate(-135deg); }
+
+  .close-glyph {
+    position: relative;
+    width: 14px;
+    height: 14px;
+  }
+  .close-glyph::before,
+  .close-glyph::after {
+    content: '';
+    position: absolute;
+    top: 6px;
+    left: 0;
+    width: 14px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--glass-fg);
+    transform: rotate(45deg);
+  }
+  .close-glyph::after { transform: rotate(-45deg); }
+
   .fadeout {
       opacity: 1;
       animation: fadeout 1s ease forwards;
@@ -734,15 +748,6 @@
       }
   }
   
-  .text-rounded-corners {
-      box-shadow: 1px 1px 5px rgba(0, 0, 0, 0.9);
-      z-index: 20;
-      background-color: rgba(255,255,255,0.7);
-      width: fit-content;
-      border-radius: 12px;
-      padding: 0 6px 0 6px;
-  }
-
   .video-duration-overlay {
       background: rgba(0,0,0,0.3);
       color: #fff;
@@ -756,13 +761,20 @@
   .date {
       position: fixed; 
       z-index: 20; 
-      height: 25px;
-      top: max(70px, calc(var(--safe-top) + 30px));
+      top: max(16px, calc(var(--safe-top) + 10px));
       left: 50%;
       transform: translate(-50%, 0);
+      padding: 0 14px;
+      height: 32px;
+      line-height: 30px;
+      border-radius: 16px;
+      font-size: 14px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
       pointer-events: none;
   }
-
+  .date p { margin: 0; }
   .play-icon-container {
       display: flex; 
       align-items: center; 
@@ -907,56 +919,67 @@
 
   .details {
       position: absolute; 
-      bottom: 60px; 
+      bottom: max(84px, calc(env(safe-area-inset-bottom, 0px) + 76px));
       left: 50%; 
-      right: 50%; 
-      width: 300px; 
+      width: min(320px, calc(100vw - 32px)); 
       transform: translateX(-50%); 
       z-index: 20;
-      padding: 6px 6px 0 6px;
+      padding: 10px 14px;
+      border-radius: 14px;
+      font-size: 14px;
   }
-
   .details > div {
     display: flex;
     justify-content: space-between;
-    line-height: 0.8;
+    gap: 16px;
+    padding: 3px 0;
   }
-
+  .details b {
+    font-weight: 500;
+    color: var(--glass-muted);
+  }
+  .details p {
+    margin: 0;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
   .icon-row {
     position: fixed;
-    bottom: 0;
     left: 0;
     right: 0;
-    height: 80px;
+    bottom: max(16px, calc(env(safe-area-inset-bottom, 0px) + 6px));
     display: flex;
     justify-content: center;
-    align-items: center;
-    gap: 30px;
     z-index: 20;
   }
-
-  .icon-wrapper {
-    background-color: rgba(255,255,255,0.7);
-    border-radius: 12px;
-    height: 48px;
-    width: 48px;
+  .icon-pill {
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 26px;
   }
-
   .icon-btn {
-    width: 48px;
-    height: 48px;
-    border-radius: 12px;
-    border: 1px solid white;
-    background: transparent;
-    box-shadow: 1px 1px 5px rgba(0, 0, 0, 0.9);
+    width: 56px;
+    height: 44px;
+    border-radius: 22px;
     cursor: pointer;
-    background-size: contain;
+    background-size: 24px 24px;
     background-repeat: no-repeat;
     background-position: center;
+    transition: background-color 120ms var(--ease-out);
   }
+  .icon-btn:hover { background-color: var(--glass-hover); }
+  .fav-on { background-image: url('/favorite-checked.svg'); animation: bump 260ms var(--ease-out); }
+  .fav-off { background-image: url('/favorite-unchecked.svg'); filter: invert(1); }
+  .trash-on { background-image: url('/deleted-filled.svg'); animation: bump 260ms var(--ease-out); }
+  .trash-off { background-image: url('/deleted.svg'); filter: invert(1); }
 
-  .fav-on { background-image: url('/favorite-checked.svg'); }
-  .fav-off { background-image: url('/favorite-unchecked.svg'); }
-  .trash-on { background-image: url('/deleted-filled.svg'); }
-  .trash-off { background-image: url('/deleted.svg'); }
+  /* Short confirmation when an item is marked */
+  @keyframes bump {
+    40% { transform: scale(1.18); }
+    100% { transform: scale(1); }
+  }
 </style>

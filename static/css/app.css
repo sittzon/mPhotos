@@ -106,3 +106,46 @@ a, .btn-link {
     .loading-progress-text:after {
         content: var(--blazor-load-percentage-text, "Loading");
     }
+
+/* ---- UI chrome: dark frosted glass that stays legible over any photo ---- */
+:root {
+    --glass-bg: rgba(28, 28, 32, 0.58);
+    --glass-bg-strong: rgba(28, 28, 32, 0.8);
+    --glass-fg: #f4f4f5;
+    --glass-muted: rgba(244, 244, 245, 0.58);
+    --glass-line: rgba(255, 255, 255, 0.14);
+    --glass-hover: rgba(255, 255, 255, 0.1);
+    --glass-active: rgba(255, 255, 255, 0.2);
+    --glass-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
+    --accent-fav: #ff6b6b;
+    --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+}
+
+.glass {
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    backdrop-filter: blur(18px) saturate(160%);
+    color: var(--glass-fg);
+    border: 1px solid var(--glass-line);
+    box-shadow: var(--glass-shadow);
+    font-family: var(--font-ui);
+}
+
+/* The icon set is drawn in black or navy; show every icon pure white on the glass. */
+.glass-icon {
+    filter: brightness(0) invert(1);
+}
+
+.glass :focus-visible,
+.glass:focus-visible {
+    outline: 2px solid rgba(255, 255, 255, 0.85);
+    outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+    }
+}

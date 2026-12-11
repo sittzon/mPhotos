@@ -1,7 +1,9 @@
 <script lang="ts">
-    import { onMount } from 'svelte';
-    import FilterOptions from './FilterOptions.svelte';
+    import { onMount, onDestroy } from 'svelte';
+    import { slide } from 'svelte/transition';
     import { cubicOut } from 'svelte/easing';
+    import FilterOptions from './FilterOptions.svelte';
+    import { unfold } from '$lib/transitions';
 
     export let currentChunkSize: number = 5;
     export let minChunkSize: number = 3;
@@ -21,206 +23,219 @@
     export let isLivePhotosFiltered: boolean = false;
     export let isPhotosFiltered: boolean = false;
 
-    let isFilterOptionsOpen: boolean = false;
-    let isModalOpen: boolean = false;
+    let container: HTMLElement;
+    let isOpen: boolean = false;
+    let isFilterOpen: boolean = false;
     let isSortedByLatest: boolean = true;
     $: isMaxChunkSize = currentChunkSize >= maxChunkSize;
     $: isMinChunkSize = currentChunkSize <= minChunkSize;
-    
-    $: if (closeFromParent) {
-        isModalOpen = false;
-        isFilterOptionsOpen = false;
-    }
+    $: activeFilterCount = [isPhotosFiltered, isLivePhotosFiltered, isVideoFiltered, isShortVideosFiltered, isFavoriteFiltered]
+        .filter(Boolean).length;
+    $: filterSummary = isShowingAll ? 'All' : `${activeFilterCount} on`;
 
-    const toggleOpenFilterOptions = () => {
-        // Emit custom event to FilterOptions
-        isFilterOptionsOpen = !isFilterOptionsOpen;
-        if (isFilterOptionsOpen) {
-            // Main options modal make darker when filter options open
-            // document.getElementById('options')?.style.setProperty('opacity', '0.8');
-        }
-        console.log("Toggling filter options from Options.svelte");
-        const event = new CustomEvent('toggleOpenFilterOptions', {
-            detail: { isOpen: isFilterOptionsOpen }
-        });
-        // const event = new CustomEvent('toggleOpenFilterOptions');
-        dispatchEvent(event);
-    }
+    $: if (closeFromParent) close();
 
-    $: options = [
-        {id: 0, displayName: 'Zoom in', func: () => {zoomInCallback()}, icon: 'zoom-in', disabled: isMinChunkSize},
-        {id: 1, displayName: 'Zoom out', func: () => {zoomOutCallback()}, icon: 'zoom-out', disabled: isMaxChunkSize},
-        {id: 2, displayName: 'Newest first', func: () => {sort(true)}, icon: 'sort-latest', disabled: isSortedByLatest},
-        {id: 3, displayName: 'Oldest first', func: () => {sort(false)}, icon: 'sort-earliest', disabled: !isSortedByLatest},
-        {id: 5, displayName: arePhotosSquare? 'Maintain proportions' : 'Square proportions', func: () => {toggleSquareProportionsCallback()}, icon: 'aspect-ratio'},
-        {id: 7, displayName: playLivePhotos ? 'Disable Auto-play' : 'Enable Auto-play', func: () => {togglePlayLivePhotosCallback()}, icon: playLivePhotos ? 'video' : 'video-off'},
-        {id: 6, displayName: 'Filter', func: () => {toggleOpenFilterOptions()}, icon: 'aspect-ratio'},
-    ]
+    const close = () => {
+        isOpen = false;
+        isFilterOpen = false;
+    };
+
+    const toggle = () => {
+        isOpen = !isOpen;
+        if (!isOpen) isFilterOpen = false;
+    };
+
+    // Close on a click outside the menu, or on Escape
+    const handleDocumentClick = (e: Event) => {
+        if (isOpen && container && !container.contains(e.target as Node)) close();
+    };
+    const handleKeydown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape' && isOpen) close();
+    };
 
     onMount(() => {
-        document.addEventListener('click', handleToggleOpen);
+        document.addEventListener('click', handleDocumentClick);
+        document.addEventListener('keydown', handleKeydown);
+    });
+    onDestroy(() => {
+        if (typeof document === 'undefined') return;
+        document.removeEventListener('click', handleDocumentClick);
+        document.removeEventListener('keydown', handleKeydown);
     });
 
-    const handleToggleOpen = (e: Event) => {
-        const target = e.target as HTMLElement;
-        if (target.closest('li button')) {
-            target.classList.add('clicked');
-        }
-        else if (target.closest('#options')) {
-            isModalOpen = !isModalOpen;
-            if (!isModalOpen) {
-                isFilterOptionsOpen = false;
-            }
-        }
-    }
-
-    const sort = (latestFirst = true) => {
+    const sort = (latestFirst: boolean) => {
+        if (isSortedByLatest === latestFirst) return;
         isSortedByLatest = latestFirst;
         // The actual sorting happens on the server (ranges are served in this order)
         orderCallback(latestFirst);
-    }
-
-    // Custom transition that handles both size and position
-    function slideAndResizeSequential(node: HTMLElement, { duration = 300, easing = cubicOut } = {}) {
-        const style = getComputedStyle(node);
-        const height = parseFloat(style.height);
-        const width = parseFloat(style.width);
-        const opacity = +style.opacity;
-
-        return {
-            duration,
-            css: (t: number) => {
-                // detect if we're entering (t increasing) or leaving (t decreasing)
-                const isEntering = t > 0.5; // crude but effective check for visual direction
-
-                let widthProgress = 0, heightProgress = 0;
-
-                if (t >= 0 && t <= 1) {
-                    if (isEntering) {
-                        // entering (0 → 1): width first, then height
-                        widthProgress = t < 0.5 ? easing(t * 2) : 1;
-                        heightProgress = t < 0.5 ? 0 : easing((t - 0.5) * 2);
-                    } else {
-                        // leaving (1 → 0): height first, then width
-                        const reversedT = 1 - t;
-                        heightProgress = reversedT < 0.5 ? easing(1 - reversedT * 2) : 0;
-                        widthProgress = reversedT < 0.5 ? 1 : easing(1 - (reversedT - 0.5) * 2);
-                    }
-                }
-
-                return `
-                    opacity: ${t * opacity};
-                    transform: translateY(${(1 - t) * -5}px);
-                    width: ${widthProgress * width}px;
-                    height: ${heightProgress * height}px;
-                `;
-            }
-        };
-    }
+    };
 </script>
 
-<button id="options" class="text-rounded-corners">
-    {#if !isModalOpen}
-        <div class="hamburger-icon" transition:slideAndResizeSequential={{ duration: 300 }}></div>
-    {:else}
-        <ul transition:slideAndResizeSequential={{duration: 300}}>
-            {#each options as {displayName, func, icon, disabled}}
-                <li>
-                    <button class="option-item {disabled ? 'disabled' : ''}"
-                        on:click={() => func()}
-                        style={`--icon-url: url('/${icon}.svg')`}>
-                        {displayName}
-                    </button>
-                </li>
-            {/each}
-        </ul>
-    {/if}
-</button>
+<div id="options" bind:this={container}>
+    <button class="toggle glass" class:open={isOpen} on:click={toggle}
+        aria-label={isOpen ? 'Close menu' : 'Open menu'} aria-expanded={isOpen}>
+        <span class="bar"></span>
+        <span class="bar"></span>
+        <span class="bar"></span>
+    </button>
 
-{#if isFilterOptionsOpen}
-    <div transition:slideAndResizeSequential={{duration: 300}}>
-        <FilterOptions 
-            isVideoFiltered={isVideoFiltered}
-            isFavoriteFiltered={isFavoriteFiltered}
-            isShowingAll={isShowingAll}
-            isShortVideosFiltered={isShortVideosFiltered}
-            isLivePhotosFiltered={isLivePhotosFiltered}
-            isPhotosFiltered={isPhotosFiltered}
-        />
-    </div>
-{/if}
+    {#if isOpen}
+        <div class="menu glass" in:unfold out:unfold={{ out: true, duration: 220 }} role="menu">
+            <div class="group">
+                <button class="item" role="menuitem" disabled={isMinChunkSize} on:click={zoomInCallback}>
+                    <span class="icon glass-icon" style="--icon: url('/zoom-in.svg')"></span>Zoom in
+                </button>
+                <button class="item" role="menuitem" disabled={isMaxChunkSize} on:click={zoomOutCallback}>
+                    <span class="icon glass-icon" style="--icon: url('/zoom-out.svg')"></span>Zoom out
+                </button>
+            </div>
+            <div class="group">
+                <button class="item" role="menuitemradio" aria-checked={isSortedByLatest} on:click={() => sort(true)}>
+                    <span class="icon glass-icon" style="--icon: url('/sort-latest.svg')"></span>Newest first
+                    {#if isSortedByLatest}<span class="check" aria-hidden="true"></span>{/if}
+                </button>
+                <button class="item" role="menuitemradio" aria-checked={!isSortedByLatest} on:click={() => sort(false)}>
+                    <span class="icon glass-icon" style="--icon: url('/sort-earliest.svg')"></span>Oldest first
+                    {#if !isSortedByLatest}<span class="check" aria-hidden="true"></span>{/if}
+                </button>
+            </div>
+            <div class="group">
+                <button class="item" role="menuitemcheckbox" aria-checked={arePhotosSquare} on:click={toggleSquareProportionsCallback}>
+                    <span class="icon glass-icon" style="--icon: url('/aspect-ratio.svg')"></span>Square thumbnails
+                    {#if arePhotosSquare}<span class="check" aria-hidden="true"></span>{/if}
+                </button>
+                <button class="item" role="menuitemcheckbox" aria-checked={playLivePhotos} on:click={togglePlayLivePhotosCallback}>
+                    <span class="icon glass-icon" style="--icon: url('/{playLivePhotos ? 'video' : 'video-off'}.svg')"></span>Play live photos
+                    {#if playLivePhotos}<span class="check" aria-hidden="true"></span>{/if}
+                </button>
+            </div>
+            <div class="group">
+                <button class="item" aria-expanded={isFilterOpen} on:click={() => isFilterOpen = !isFilterOpen}>
+                    <span class="icon glass-icon" style="--icon: url('/filter.svg')"></span>Filter
+                    <span class="summary">{filterSummary}</span>
+                    <span class="chevron" class:turned={isFilterOpen} aria-hidden="true"></span>
+                </button>
+                {#if isFilterOpen}
+                    <div transition:slide={{ duration: 160, easing: cubicOut }}>
+                        <FilterOptions
+                            isVideoFiltered={isVideoFiltered}
+                            isFavoriteFiltered={isFavoriteFiltered}
+                            isShowingAll={isShowingAll}
+                            isShortVideosFiltered={isShortVideosFiltered}
+                            isLivePhotosFiltered={isLivePhotosFiltered}
+                            isPhotosFiltered={isPhotosFiltered}
+                        />
+                    </div>
+                {/if}
+            </div>
+        </div>
+    {/if}
+</div>
 
 <style>
     #options {
-        cursor: pointer;
-        font-size: 16px;
-        top: max(70px, calc(var(--safe-top) + 30px));
-        right: 10px;
         position: fixed;
-        align-items: center;
-        box-shadow: 1px 1px 5px rgba(0, 0, 0, 0.9);
-        z-index: 1;
-        border: 1px solid white;
+        top: max(16px, calc(var(--safe-top) + 10px));
+        right: 12px;
+        z-index: 3;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 8px;
     }
-    
-    button {
-        overflow: hidden;
-        color: black;
-        background: none;
-        border: none;
+
+    .toggle {
+        width: 40px;
+        height: 40px;
+        border-radius: 50%;
         padding: 0;
-        width: 100%;
-        text-align: right;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        cursor: pointer;
+        transition: background-color 140ms var(--ease-out);
     }
-    
-    .hamburger-icon {
-        width: 32px;
-        height: 32px;
-        background: url('/hamburger.svg') no-repeat center;
-        background-size: contain;
-        margin: 5px 5px 5px 5px;
-        border-radius: 30px;
+    .toggle:hover { background: var(--glass-bg-strong); }
+
+    /* Three bars that fold into a cross when the menu is open */
+    .bar {
+        display: block;
+        width: 16px;
+        height: 1.5px;
+        border-radius: 1px;
+        background: var(--glass-fg);
+        transition: transform 180ms var(--ease-out), opacity 120ms var(--ease-out);
     }
-    
-    ul {
-        border-radius: 12px;
-        background-color: rgba(255,255,255,0.8);
-        max-height: 100%; 
-        margin: 0;
-        list-style: none;
-        list-style-type: none;
-        text-align: right;
-        padding: 5px 5px 5px 32px;
-        width: 200px;
-    }
-    
-    li {
-        margin: 5px 0;
+    .open .bar:nth-child(1) { transform: translateY(5.5px) rotate(45deg); }
+    .open .bar:nth-child(2) { opacity: 0; }
+    .open .bar:nth-child(3) { transform: translateY(-5.5px) rotate(-45deg); }
+
+    .menu {
+        width: 232px;
+        max-height: calc(100dvh - 140px);
+        overflow-y: auto;
+        border-radius: 16px;
+        padding: 4px 0;
+        background: var(--glass-bg-strong);
     }
 
-    .option-item::before {
-        content: '';
-        position: absolute;
-        left: 8px;
-        width: 24px;
-        height: 24px;
-        background: var(--icon-url) no-repeat center;
-        background-size: contain;
+    .group + .group {
+        border-top: 1px solid var(--glass-line);
+        margin-top: 4px;
+        padding-top: 4px;
     }
 
-    .disabled {
-        pointer-events: none;
-        opacity: 0.3;
+    .item {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: calc(100% - 8px);
+        margin: 0 4px;
+        padding: 8px 10px;
+        border: none;
+        border-radius: 10px;
+        background: none;
+        color: var(--glass-fg);
+        font-size: 15px;
+        text-align: left;
+        cursor: pointer;
+        transition: background-color 120ms var(--ease-out);
     }
-    
-    .text-rounded-corners {
-        background-color: rgba(255,255,255,0.7);
-        width: fit-content;
-        border-radius: 12px;
-        margin: 0;
+    .item:hover:not(:disabled) { background: var(--glass-hover); }
+    .item:active:not(:disabled) { background: var(--glass-active); }
+    .item:disabled { opacity: 0.35; cursor: default; }
+
+    .icon {
+        flex: none;
+        width: 20px;
+        height: 20px;
+        background: var(--icon) no-repeat center / contain;
     }
 
-    .clicked {
-        background-color: aliceblue;
+    .check {
+        margin-left: auto;
+        width: 12px;
+        height: 7px;
+        border-left: 2px solid var(--glass-fg);
+        border-bottom: 2px solid var(--glass-fg);
+        transform: translateY(-2px) rotate(-45deg);
     }
+
+    .summary {
+        margin-left: auto;
+        color: var(--glass-muted);
+        font-size: 13px;
+    }
+
+    .chevron {
+        width: 7px;
+        height: 7px;
+        border-right: 1.5px solid var(--glass-muted);
+        border-bottom: 1.5px solid var(--glass-muted);
+        transform: rotate(-45deg);
+        transition: transform 160ms var(--ease-out);
+    }
+    .chevron.turned { transform: rotate(45deg); }
 </style>
