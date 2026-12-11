@@ -245,7 +245,8 @@ export async function generateThumbnailBytes(imagePath: string, w: number, h: nu
             .webp({ quality });
         await webFile.toFile(outPath);
     } catch (e) {
-        const reason = e instanceof Error ? e.message : String(e);
+        // libvips messages can span several lines; keep one errors-file entry per line.
+        const reason = (e instanceof Error ? e.message : String(e)).trim().replace(/\s*\n\s*/g, ' | ');
         let fileInfo = '';
         try {
             const stat = await fs.stat(imagePath);
@@ -253,7 +254,9 @@ export async function generateThumbnailBytes(imagePath: string, w: number, h: nu
         } catch {
             // The source may have been removed while we were reading it.
         }
-        console.error(`[media] FAILED ${imagePath}${fileInfo} -> ${outPath}: ${reason}`);
+        // Rethrow so the caller (repair queue or file watcher) logs it to the console
+        // and the errors file, like failed video thumbnails.
+        throw new Error(`Image thumbnail generation failed for ${imagePath}${fileInfo} -> ${outPath}: ${reason}`);
     }
 }
 
