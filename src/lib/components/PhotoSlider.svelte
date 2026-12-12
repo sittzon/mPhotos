@@ -20,11 +20,12 @@
   $: currentPhoto = photos[currentIndex] ?? null;
   $: onIndexChange?.(currentIndex);
 
-  // Full-resolution image, loaded once the photo is zoomed in (the slider shows the
-  // 1200px medium image otherwise). HEIC is converted by the server.
+  // The original photo, loaded in the background as soon as the photo is zoomed in
+  // (the slider shows the 1200px medium image otherwise) and swapped in once it is
+  // decoded. HEIC is converted to a full-size JPEG by the server.
   let fullSrc: Record<string, string> = {};
   let loadingFull = new Set<string>();
-  $: if (scale > 1.3 && currentPhoto && currentPhoto.type === 'photo') loadFull(currentPhoto.guid);
+  $: if (scale > 1.05 && currentPhoto && currentPhoto.type === 'photo') loadFull(currentPhoto.guid);
   function loadFull(guid: string) {
     if (fullSrc[guid] || loadingFull.has(guid)) return;
     loadingFull.add(guid);
