@@ -274,6 +274,7 @@
 
   onDestroy(() => {
     clearTimeout(controlsHideTimeout);
+    cancelSlide();
     window.removeEventListener("resize", handleResize);
     document.removeEventListener("keyup", keyPressUp);
   });
@@ -324,11 +325,11 @@
         return;
       }
       if (key.code=='ArrowLeft') {
-        prev();
+        slideTo(-1);
         return;
       }
       if (key.code=='ArrowRight') {
-        next();
+        slideTo(1);
         return;
       }
       return;
@@ -340,10 +341,10 @@
     }
 
     if (key.code=='ArrowRight') {
-      next();
+      slideTo(1);
     }
     if (key.code=='ArrowLeft') {
-      prev();
+      slideTo(-1);
     }
     if (key.code=='Escape') {
       resetSlider();
@@ -396,6 +397,30 @@
     currentIndex = wrap(currentIndex - 1);
   }
   
+  // Arrow buttons: switch at once. A tap on a button ends as a touch on the slider,
+  // which turns the slide transition on, so turn it off before moving.
+  const nextInstant = () => { cancelSlide(); animating = false; diffX = 0; next(); };
+  const prevInstant = () => { cancelSlide(); animating = false; diffX = 0; prev(); };
+
+  // Arrow keys: slide the neighbouring photo in, like a swipe
+  let slideTimer: ReturnType<typeof setTimeout> | null = null;
+  const cancelSlide = () => {
+    if (slideTimer) { clearTimeout(slideTimer); slideTimer = null; }
+  };
+  const slideTo = (dir: 1 | -1) => {
+    if (slideTimer) return; // one slide at a time while a key is held
+    scale = 1; lastScale = 1;
+    translateX = 0; translateY = 0; lastTranslateX = 0; lastTranslateY = 0;
+    animating = true;
+    diffX = dir * (viewportWidth + 10);
+    slideTimer = setTimeout(() => {
+      slideTimer = null;
+      animating = false;
+      diffX = 0;
+      dir === 1 ? next() : prev();
+    }, 200);
+  };
+
   // Touch handling
   let startX = 0;
   let startY = 0;
@@ -682,8 +707,8 @@
 <div id="slider" bind:this={sliderEl} on:touchstart={onTouchStart} on:touchmove={onTouchMove} on:touchend={onTouchEnd}
   on:dblclick={onDoubleClick} on:mousedown={onMouseDown} class:zoomed={scale > 1} class:dragging={!!mouseDrag} role="navigation">
   {#if scale <= 1 && !isVideoPlaying}
-    <button class="arrow left glass fadeout" on:click={prev} aria-label="Previous"><span class="arrow-glyph"></span></button>
-    <button class="arrow right glass fadeout" on:click={next} aria-label="Next"><span class="arrow-glyph"></span></button>
+    <button class="arrow left glass fadeout" on:click={prevInstant} aria-label="Previous"><span class="arrow-glyph"></span></button>
+    <button class="arrow right glass fadeout" on:click={nextInstant} aria-label="Next"><span class="arrow-glyph"></span></button>
     
     <div class="glass date fadeout5s" style="opacity:{slideshowOpacity};">
       <p>{getDateFormattedLong(currentPhoto)}</p>
