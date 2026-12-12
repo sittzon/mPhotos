@@ -119,8 +119,11 @@
 
     onMount(async () =>
     {
-        // outerHeight can be 0 while a tab loads in the background; fall back to innerHeight
-        windowHeight = window.outerHeight || window.innerHeight;
+        measureWindowHeight();
+        window.addEventListener('resize', measureWindowHeight);
+        window.addEventListener('orientationchange', measureWindowHeight);
+        window.visualViewport?.addEventListener('resize', measureWindowHeight);
+        document.addEventListener('visibilitychange', measureWindowHeight);
 
         // Read and set options from cookies
         const tempChunkSize = getCookie('mphotos-zoomLevel');
@@ -612,6 +615,22 @@
         cancelScrollDebounce();
     }
 
+    // Height of the grid. iOS 26 Home Screen apps with viewport-fit=cover can report a
+    // window shorter than the screen at launch (WebKit bug), which left a black strip at
+    // the bottom; so take the largest value any API reports, use the screen size when
+    // running standalone, and measure again whenever the viewport changes.
+    const measureWindowHeight = () => {
+        // outerHeight can be 0 while a tab loads in the background
+        let h = Math.max(window.innerHeight, window.outerHeight || 0, document.documentElement.clientHeight);
+        const standalone = window.matchMedia('(display-mode: standalone)').matches
+            || (navigator as Navigator & { standalone?: boolean }).standalone === true;
+        if (standalone && screen.width && screen.height) {
+            const landscape = window.matchMedia('(orientation: landscape)').matches;
+            h = Math.max(h, landscape ? Math.min(screen.width, screen.height) : Math.max(screen.width, screen.height));
+        }
+        if (h > 0 && h !== windowHeight) windowHeight = h;
+    };
+
     // Update max chunk size based on window width
     // To be run when window is resized, orientation changed or zooming in/out
     const updateMaxChunkSize = () => {
@@ -773,6 +792,12 @@
         cancelScrollDebounce();
         loopClips.destroy();
         removeGridListeners();
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('resize', measureWindowHeight);
+            window.removeEventListener('orientationchange', measureWindowHeight);
+            window.visualViewport?.removeEventListener('resize', measureWindowHeight);
+            document.removeEventListener('visibilitychange', measureWindowHeight);
+        }
     });
 
     function onScrollSettled(start: number, end: number) {
@@ -1230,7 +1255,7 @@
     on:editArea={openMap}
 />
 
-<div id="virtual-list-wrapper">
+<div id="virtual-list-wrapper" style="height: {windowHeight}px">
     {#if !initialLoaded}
         <div class="loading" aria-label="Loading photos"></div>
     {:else if chunkedPhotos.length === 0}
@@ -1312,8 +1337,8 @@
 
     #virtual-list-wrapper {
         position: absolute;
-        width: 100dvw;
-        height: 100dvh;
+        width: 100%;
+        min-height: 100lvh;
         z-index: -1000;
     }
 
