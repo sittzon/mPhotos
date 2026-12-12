@@ -50,7 +50,9 @@ The dev server runs with hot reload on **http://localhost:5173**. ffmpeg is only
 
 ## Design goals
 ### Performance
-Primary goal is great performance with a large amount (>10 000) of photos. This is primarily solved by using a virtual grid with small webp optimized thumbnails. A server that uses an ssd for thumbnail cache also never hurts. Has been tested using regular harddisks with good performance. 5GHz Wifi is strongly recommended though. 
+Primary goal is great performance with a large amount (>10 000) of photos. This is primarily solved by using a virtual grid with small webp optimized thumbnails. A server that uses an ssd for thumbnail cache also never hurts. Has been tested using regular harddisks with good performance.
+
+**Use 5 GHz Wi-Fi.** The network is usually the slowest link: the server answers a thumbnail in about 10 ms, so how fast the grid fills in and how quickly full-size photos appear in the PhotoSlider mostly depends on the Wi-Fi. Moving a phone from 2.4 GHz to 5 GHz is a huge step up in image loading, because of the much higher bandwidth, lower latency and less interference from neighbouring networks. If your router shares one network name for both bands, staying close to it (or using a separate 5 GHz network name) keeps the phone on 5 GHz.
 
 ### Simplicity
 Secondary goal is ease of use. Other then being pretty simple (showing photos), this means that the entire library is considered a read-only archive. This also means that the following features will probably not be implemented:
