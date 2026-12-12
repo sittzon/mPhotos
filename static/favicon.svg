@@ -1,15 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="mPhotos">
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 512 512" role="img" aria-label="mPhotos">
   <defs>
-    <linearGradient id="g" x1="0" x2="1" y1="0" y2="1">
-      <stop offset="0%" stop-color="#FF8A00"/>
-      <stop offset="100%" stop-color="#FF3D81"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26262c"/><stop offset="1" stop-color="#0d0d10"/>
     </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#FFC24B"/><stop offset="0.5" stop-color="#FF5E62"/><stop offset="1" stop-color="#7B4BE0"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.22"/><stop offset="1" stop-color="#fff" stop-opacity="0.07"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.45"/><stop offset="1" stop-color="#fff" stop-opacity="0.05"/>
+    </linearGradient>
+    <clipPath id="hero"><rect x="72" y="72" width="176" height="368" rx="44"/></clipPath>
   </defs>
-
-  <rect x="0" y="0" width="64" height="64" rx="14" fill="#151515"/>
-
-  <rect x="5" y="5" width="25" height="25" rx="7" fill="none" stroke="#555" stroke-width="2.5"/>
-  <rect x="34" y="5" width="25" height="25" rx="7" fill="none" stroke="#555" stroke-width="2.5"/>
-  <rect x="5" y="34" width="25" height="25" rx="7" fill="none" stroke="#555" stroke-width="2.5"/>
-  <rect x="34" y="34" width="25" height="25" rx="7" fill="url(#g)"/>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <g transform="translate(256 256) scale(1.0) translate(-256 -256)">
+    <g clip-path="url(#hero)">
+      <rect x="72" y="72" width="176" height="368" fill="url(#sky)"/>
+      <circle cx="176" cy="196" r="34" fill="#FFF3D6"/>
+      <path d="M40 360 L118 286 L160 322 L214 262 L290 340 L290 460 L40 460 Z" fill="#3B1F6E" opacity="0.75"/>
+      <path d="M40 404 L104 352 L150 384 L206 336 L290 396 L290 460 L40 460 Z" fill="#1E1240"/>
+    </g>
+    <rect x="72.75" y="72.75" width="174.5" height="366.5" rx="43.25" fill="none" stroke="#fff" stroke-opacity="0.25" stroke-width="1.5"/>
+    <rect x="264" y="72" width="176" height="176" rx="44" fill="url(#glass)"/>
+    <rect x="264.75" y="72.75" width="174.5" height="174.5" rx="43.25" fill="none" stroke="url(#rim)" stroke-width="1.5"/>
+    <rect x="264" y="264" width="176" height="176" rx="44" fill="url(#glass)" opacity="0.7"/>
+    <rect x="264.75" y="264.75" width="174.5" height="174.5" rx="43.25" fill="none" stroke="url(#rim)" stroke-width="1.5" opacity="0.7"/>
+  </g>
 </svg>
