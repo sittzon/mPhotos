@@ -402,6 +402,7 @@
   let diffY = 0; // For swiping between photos
   let rotate = 0; // For rotating when dragging up/down
   let startDistance = 0; // For pinch to zoom
+  let pinchAnchor: { x: number; y: number } | null = null; // Photo point held under the pinch
   let scale = 1; // For pinch to zoom
   let lastScale = 1; // For pinch to zoom
   let translateX = 0; // For panning when zoomed
@@ -431,6 +432,11 @@
     {
       startDistance = getDistance(e.touches);
       lastScale = scale;
+      // The photo point under the pinch midpoint, in unscaled photo coordinates
+      // relative to the centre (a point d lands on screen at centre + s * (d + t))
+      const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2 - viewportWidth / 2;
+      const my = (e.touches[0].clientY + e.touches[1].clientY) / 2 - window.innerHeight / 2;
+      pinchAnchor = { x: mx / scale - translateX, y: my / scale - translateY };
     }
     else if (e.touches.length === 1) {
       startX = e.touches[0].clientX - lastTranslateX;
@@ -447,6 +453,13 @@
     if (e.touches.length === 2) {
       const distance = getDistance(e.touches);
       scale = Math.min(Math.max(lastScale * (distance / startDistance), 1), 4);
+      // Keep the anchored photo point under the (moving) midpoint
+      if (pinchAnchor && scale > 1) {
+        const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2 - viewportWidth / 2;
+        const my = (e.touches[0].clientY + e.touches[1].clientY) / 2 - window.innerHeight / 2;
+        translateX = mx / scale - pinchAnchor.x;
+        translateY = my / scale - pinchAnchor.y;
+      }
       // Replace current photo src with fullsize img
       // currentPhoto.src = photos[currentIndex].full?? photos[currentIndex].medium;
     }
@@ -517,6 +530,19 @@
       changingSlide = false; closingSlide = false;
       nextOnTouchEnd = false; prevOnTouchEnd = false; closeOnTouchEnd = false;
       toggleZoomAt(t.clientX, t.clientY);
+      return;
+    }
+    pinchAnchor = null;
+    if (e.touches.length > 0) {
+      // A finger lifted mid-gesture (e.g. one of a pinch): keep the photo where it
+      // is and let the remaining finger pan from here; settle when the last lifts
+      animating = false;
+      lastScale = scale;
+      lastTranslateX = translateX;
+      lastTranslateY = translateY;
+      startX = e.touches[0].clientX - lastTranslateX;
+      startY = e.touches[0].clientY - lastTranslateY;
+      if (e.touches.length === 2) onTouchStart(e);
       return;
     }
     hasSwitchedDetailsInfo = false;
