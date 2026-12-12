@@ -1,7 +1,9 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { env } from '$env/dynamic/private';
-import { generateThumbnailBytes, generateVideoThumbnail, generateVideoLoopClip } from '$helpers/imagehelper';
+import sharp from 'sharp';
+import heicConvert from 'heic-convert';
+import { generateThumbnailBytes, generateVideoThumbnail, generateVideoLoopClip, writeAtomically } from '$helpers/imagehelper';
 import type { PhotoServerModel } from '$api';
 
 const thumbsDir = env.GENERATED_THUMBNAILS || '/thumbs';
@@ -152,4 +154,76 @@ export function scheduleMediaRepair(photos: PhotoServerModel[]): void {
         repairQueue.push(photo);
     }
     drainRepairQueue();
+}
+
+
+// Remove every generated file of a photo (thumbnail, medium, loop clip, size
+// variants, converted full image, leftover temp files).
+export async function removeMediaFiles(guid: string): Promise<void> {
+    await waitForMediaGeneration(guid);
+    const dir = buildMediaDir(guid);
+    const names = await fs.readdir(dir).catch(() => [] as string[]);
+    for (const name of names) {
+        if (name.startsWith(guid)) await fs.unlink(path.join(dir, name)).catch(() => { });
+    }
+}
+
+// Derived files made on first request (size variants, converted full images).
+// Concurrent requests for the same file share one job.
+const derivedJobs = new Map<string, Promise<string | null>>();
+
+function derive(outPath: string, make: () => Promise<void>): Promise<string | null> {
+    const running = derivedJobs.get(outPath);
+    if (running) return running;
+    const job = (async () => {
+        if (await exists(outPath)) return outPath;
+        await make();
+        return outPath;
+    })()
+        .catch(async (e) => {
+            const reason = e instanceof Error ? e.message : String(e);
+            console.error(`[media] ${outPath}: ${reason}`);
+            await fs.appendFile(errorLogFilename, `[${new Date().toISOString()}] [media] ${outPath}: ${reason}\n`).catch(() => { });
+            return null;
+        })
+        .finally(() => derivedJobs.delete(outPath));
+    derivedJobs.set(outPath, job);
+    return job;
+}
+
+export const SMALL_THUMB_WIDTH = 160;
+export const LARGE_THUMB_WIDTH = 640;
+
+// Grid thumbnails in more than one size: small for dense grids, large for zoomed-in
+// grids on big or high-density screens. Both are made from already generated media
+// (cheap), so they are created lazily when first requested.
+export async function getThumbVariant(guid: string, size: 's' | 'l'): Promise<string | null> {
+    const dir = buildMediaDir(guid);
+    const outPath = path.join(dir, `${guid}-${size}.webp`);
+    const source = size === 's' ? path.join(dir, `${guid}.webp`) : path.join(dir, `${guid}-medium.webp`);
+    if (!await exists(source)) return null;
+    return derive(outPath, () => writeAtomically(outPath, tmp =>
+        sharp(source)
+            .resize({ width: size === 's' ? SMALL_THUMB_WIDTH : LARGE_THUMB_WIDTH, withoutEnlargement: true })
+            .webp({ quality: size === 's' ? 70 : 82 })
+            .toFile(tmp).then(() => undefined)));
+}
+
+// Full-resolution image the browser can display. JPEG/PNG originals are served as
+// they are; HEIC (which only Safari can show) is converted to JPEG once and cached.
+export async function getDisplayableFullImage(photo: PhotoServerModel): Promise<{ path: string; type: string } | null> {
+    const ext = path.extname(photo.location).toLowerCase();
+    if (ext !== '.heic' && ext !== '.heif') {
+        return { path: photo.location, type: ext === '.png' ? 'image/png' : 'image/jpeg' };
+    }
+    const dir = buildMediaDir(photo.guid);
+    await fs.mkdir(dir, { recursive: true });
+    const outPath = path.join(dir, `${photo.guid}-full.jpg`);
+    const result = await derive(outPath, async () => {
+        const input = await fs.readFile(photo.location);
+        const jpeg = await heicConvert({ buffer: input, format: 'JPEG', quality: 0.9 });
+        await writeAtomically(outPath, tmp =>
+            sharp(Buffer.from(jpeg)).rotate().jpeg({ quality: 88, mozjpeg: true }).toFile(tmp).then(() => undefined));
+    });
+    return result ? { path: result, type: 'image/jpeg' } : null;
 }

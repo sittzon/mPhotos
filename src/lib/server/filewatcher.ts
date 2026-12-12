@@ -2,16 +2,18 @@ import chokidar from 'chokidar';
 import type { FSWatcher } from 'chokidar';
 import { env } from '$env/dynamic/private';
 import { memoryCache } from '$helpers/memorycache';
-import { photosMetaCacheKey, photosVersionKey, writeJsonAtomic, withIngestionLock, normalizeLivePhotoLinks } from '$helpers/filehelper';
+import { photosMetaCacheKey, withIngestionLock, normalizeLivePhotoLinks } from '$helpers/filehelper';
 import { getHashString, getImageDimensions, getVideoDimensions, getVideoDuration, getDateTakenFromPath } from '$helpers/imagehelper';
-import { generateMedia, waitForMediaGeneration } from '$lib/server/media';
+import { generateMedia, removeMediaFiles } from '$lib/server/media';
+import { loadPhotosFromDb, savePhotos, deleteExtras } from '$lib/server/db';
+import { setPhotos } from '$lib/server/library';
+import { scheduleExtras } from '$lib/server/extras';
 import fs from 'fs/promises';
 import path from 'path';
 import type { PhotoServerModel } from '$api';
 
 const originalsDir = env.ORIGINAL_PHOTOS || '/originals';
 const thumbsDir = env.GENERATED_THUMBNAILS || '/thumbs';
-const metaDataFilename = path.join(thumbsDir, env.METADATA_FILE || 'metadata.json');
 const errorLogFilename = path.join(thumbsDir, env.ERRORS_FILE || 'errors.log');
 const videoExts = ['.mp4', '.mov'];
 const imageExts = ['.jpg', '.jpeg', '.heic', '.heif', '.png'];
@@ -21,25 +23,10 @@ let debounceTimer: NodeJS.Timeout | null = null;
 let pendingEvents: Map<string, 'add' | 'unlink' | 'change'> = new Map();
 let isProcessingEvents = false;
 
-function buildThumbnailPath(guid: string): { thumb: string; medium: string; loop: string; dir: string } {
-    const sub1 = guid.substring(0, 2);
-    const sub2 = guid.substring(2, 4);
-    const dir = path.join(thumbsDir, sub1, sub2);
-    return {
-        dir,
-        thumb: path.join(dir, guid + '.webp'),
-        medium: path.join(dir, guid + '-medium.webp'),
-        loop: path.join(dir, guid + '-loop.mp4')
-    };
-}
-
+// Remove all generated media and extras of a photo that changed or was deleted.
 async function cleanupThumbnails(guid: string) {
-    const { dir, thumb, medium, loop } = buildThumbnailPath(guid);
-    await fs.unlink(thumb).catch(() => { });
-    await fs.unlink(medium).catch(() => { });
-    await fs.unlink(loop).catch(() => { });
-    // Legacy name written by older versions of the watcher.
-    await fs.unlink(path.join(dir, guid + '_loop.mp4')).catch(() => { });
+    await removeMediaFiles(guid);
+    deleteExtras([guid]);
 }
 
 // Find the still image that belongs to a Live Photo video (same path, different
@@ -132,13 +119,7 @@ async function processPendingEvents() {
                 : [];
 
             if (photoMetadata.length === 0) {
-                try {
-                    const metaRaw = await fs.readFile(metaDataFilename, 'utf-8');
-                    const parsed = JSON.parse(metaRaw);
-                    if (Array.isArray(parsed)) photoMetadata = parsed;
-                } catch {
-                    console.log('No existing metadata to sync with');
-                }
+                photoMetadata = loadPhotosFromDb();
             }
 
             normalizeLivePhotoLinks(photoMetadata);
@@ -160,7 +141,6 @@ async function processPendingEvents() {
                             wasIndexed = true;
                             // Let any in-flight repair finish using the old guid, then
                             // remove its outputs before regenerating from the new file.
-                            await waitForMediaGeneration(existing.guid);
                             await cleanupThumbnails(existing.guid);
                             photoMetadata.splice(existingIndex, 1);
                         }
@@ -189,7 +169,6 @@ async function processPendingEvents() {
                         const existingIndex = photoMetadata.findIndex(p => p.location === filePath);
                         if (existingIndex !== -1) {
                             const removed = photoMetadata[existingIndex];
-                            await waitForMediaGeneration(removed.guid);
                             await cleanupThumbnails(removed.guid);
                             photoMetadata.splice(existingIndex, 1);
 
@@ -221,9 +200,8 @@ async function processPendingEvents() {
             normalizeLivePhotoLinks(photoMetadata);
             photoMetadata.sort((a, b) => a.dateTaken.localeCompare(b.dateTaken));
 
-            await writeJsonAtomic(metaDataFilename, photoMetadata);
-            memoryCache[photosMetaCacheKey] = photoMetadata;
-            memoryCache[photosVersionKey] = (memoryCache[photosVersionKey] || 0) + 1;
+            savePhotos(photoMetadata);
+            setPhotos(photoMetadata);
             console.log('Metadata updated from file watcher');
         });
 
@@ -239,6 +217,7 @@ async function processPendingEvents() {
                 await fs.appendFile(errorLogFilename, `[${now}] [media] ${message}\n`).catch(() => { });
             }
         }
+        scheduleExtras();
     } catch (e) {
         // Previously an unhandled rejection here would take down the process.
         console.error('Error processing file watcher batch:', e);

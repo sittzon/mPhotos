@@ -106,15 +106,8 @@ export function normalizeLivePhotoLinks(photos: PhotoServerModel[]): void {
 }
 
 // GUIDs are SHA-256 hex strings. Validate before using one in a filesystem path.
-export const isGuid = (value: string | undefined | null): value is string =>
+export const isGuid = (value: unknown): value is string =>
     typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-
-// Map GUID to original file location
-export function guidToLocation(guid: string): string | null {
-    const photos: PhotoServerModel[] = memoryCache[photosMetaCacheKey] || [];
-    // console.log(photos.find(x => x.guid === guid));
-    return photos.find(x => x.guid === guid)?.location ?? null;
-}
 
 // Recursively get all files in the directory
 export async function getFileInfosRecursively(root: string): Promise<Array<FileInfo>> {

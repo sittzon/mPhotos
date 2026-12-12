@@ -1,12 +1,19 @@
 <script lang="ts">
     import { onMount, onDestroy } from "svelte";
-	import { writable } from 'svelte/store';
-    import type { DateIndexEntry, MetadataRangeResponse, PhotoModel } from "$api";
+    import type { DateIndexEntry, PhotoModel } from "$api";
 	import VirtualList from 'svelte-tiny-virtual-list';
 	import type { ItemsUpdatedEvent } from 'svelte-tiny-virtual-list';
     import PhotoSlider from '$components/PhotoSlider.svelte';
     import DatePicker from '$components/DatePicker.svelte';
     import Options from "$components/Options.svelte";
+    import PhotoTile from '$components/PhotoTile.svelte';
+    import BottomBar from '$components/BottomBar.svelte';
+    import type { View } from '$components/BottomBar.svelte';
+    import SelectionBar from '$components/SelectionBar.svelte';
+    import TopChips from '$components/TopChips.svelte';
+    import { getCookie, setCookie } from '$lib/client/cookies';
+    import { LoopClipCache } from '$lib/client/loopCache';
+    import { fetchRange, fetchOnThisDay, bulk, downloadMany, shareMany, canShareFiles, type RangeResult } from '$lib/client/api';
 
     let virtualList: VirtualList;
     
@@ -64,64 +71,48 @@
 
     let allVideosPaused: boolean = false;
 
+    // Live Photo loop clips of the rows on screen (bounded blob URL cache)
     let blobUrlCache: Record<string, string> = {};
-    let preloadingBlobs: Set<string> = new Set();
-    // Loop clips are kept as blob URLs so they replay without refetching. Bound the
-    // cache (least recently used first out) so a long scroll session does not keep
-    // every clip in memory; clips of the rows on screen are never evicted.
-    const MAX_BLOB_URLS = 60;
-    let blobUrlOrder: string[] = [];        // least recently used first
-    let visibleBlobGuids: Set<string> = new Set();
+    const loopClips = new LoopClipCache(60, urls => { blobUrlCache = urls; });
 
-    function touchBlobUrl(guid: string) {
-        blobUrlOrder = blobUrlOrder.filter(g => g !== guid);
-        blobUrlOrder.push(guid);
-    }
+    // Extra filters set from the map and the camera menu (for this session only)
+    let areaBbox: [number, number, number, number] | null = null;
+    let cameraFilter: string | null = null;
+    let mapOpen: boolean = false;
+    let MapView: typeof import('$components/MapView.svelte').default | null = null;
 
-    function trimBlobUrlCache() {
-        if (blobUrlOrder.length <= MAX_BLOB_URLS) return;
-        const next = { ...blobUrlCache };
-        const keep: string[] = [];
-        let excess = blobUrlOrder.length - MAX_BLOB_URLS;
-        for (const guid of blobUrlOrder) {
-            if (excess > 0 && !visibleBlobGuids.has(guid)) {
-                URL.revokeObjectURL(next[guid]);
-                delete next[guid];
-                excess--;
-            } else {
-                keep.push(guid);
-            }
-        }
-        blobUrlOrder = keep;
-        blobUrlCache = next;
-    }
+    // Photos from this day in earlier years, and a second slider to browse them
+    let onThisDay: PhotoModel[] = [];
+    let onThisDayOpen: boolean = false;
+    let onThisDayIndex: number = 0;
 
-    async function preloadBlobUrl(guid: string) {
-        if (blobUrlCache[guid]) {
-            touchBlobUrl(guid);
-            return;
-        }
-        if (preloadingBlobs.has(guid)) return;
-        preloadingBlobs.add(guid);
-        try {
-            const resp = await fetch(`api/video/${guid}/loop`);
-            if (!resp.ok) return;
-            const blob = await resp.blob();
-            blobUrlCache = { ...blobUrlCache, [guid]: URL.createObjectURL(blob) };
-            touchBlobUrl(guid);
-            trimBlobUrlCache();
-        } catch {
-            // preload failed, will use fallback
-        } finally {
-            preloadingBlobs.delete(guid);
-        }
-    }
+    // Multi-select
+    let selecting: boolean = false;
+    let selected: Set<string> = new Set();
+    let lastToggledIndex: number = -1;
+    let selectionBusy: boolean = false;
+    let shareSupported: boolean = false;
+    $: selectedPhotos = photos.filter((p): p is PhotoModel => !!p && selected.has(p.guid));
+    $: allSelectedFavorites = selectedPhotos.length > 0 && selectedPhotos.every(p => p.isFavorite);
 
-    let libraryHighlighted: boolean = true;
-    let favoritesHighlighted: boolean = false;
-    let trashHighlighted: boolean = false;
-    // Position of the sliding highlight in the bottom bar
-    $: activeView = trashHighlighted ? 2 : favoritesHighlighted ? 1 : 0;
+    // Keyboard navigation in the grid (-1: no keyboard focus shown)
+    let focusedIndex: number = -1;
+    // Photo the slider is showing, so the grid can follow it when the slider closes
+    let sliderIndex: number = 0;
+
+    // Grid thumbnail size for the current density: small for dense grids, large
+    // for zoomed-in grids on big or high-density screens.
+    let thumbSize: '' | 's' | 'l' = '';
+    let cellWidth: number = 100;
+    const updateThumbSize = () => {
+        const px = (window.innerWidth / chunkSize) * (window.devicePixelRatio || 1);
+        thumbSize = px <= 180 ? 's' : px > 420 ? 'l' : '';
+        cellWidth = window.innerWidth / chunkSize;
+    };
+
+    let currentView: Exclude<View, 'places'> = 'library';
+    // False until the first metadata response; the empty-state message waits for it
+    let initialLoaded: boolean = false;
 
     const months = [ "January", "February", "March", "April", "May", "June", 
            "July", "August", "September", "October", "November", "December" ];
@@ -150,9 +141,13 @@
         playLivePhotos = tempPlayLivePhotos === 'true' ? true : false;
         filterAll = (!filterVideos && !filterFavorites && !filterShortVideos && !filterLivePhotos && !filterPhotos);
         showSquareThumbs = tempSquareProportions === 'true' ? true : false;
+        updateThumbSize();
+        shareSupported = canShareFiles();
+        fetchOnThisDay().then(list => { onThisDay = list; });
 
         // Fetch the first range of metadata (includes total count + date index)
         await refreshMetadata('initial');
+        initialLoaded = true;
         if (totalPhotos > 0) {
             // Restore previous scroll position (a row index stored in a cookie)
             const targetRow = tempScrollToIndex ? +tempScrollToIndex : -1;
@@ -165,13 +160,16 @@
 
         // Add event listeners
         window.addEventListener("orientationchange", () => calcRowHeights(showSquareThumbs, true));
-        window.addEventListener("resize", () => calcRowHeights(showSquareThumbs, true));
+        window.addEventListener("resize", () => { updateThumbSize(); calcRowHeights(showSquareThumbs, true); });
+        window.addEventListener("keydown", gridKeyDown);
+        addGridListeners();
         window.addEventListener("scroll", handleScrollCapture, true);
         window.addEventListener("scroll", () => {isFingerDown = true; handleCloseAllModals()});
         window.addEventListener("touchstart", handleTouchStart);
         window.addEventListener("touchend", handleTouchEnd);
         window.addEventListener("touchcancel", handleTouchEnd);
         window.addEventListener("keyup", keyPressUp);
+        window.addEventListener("mousedown", () => { focusedIndex = -1; });
         
         // Events from FilterOptions
         window.addEventListener("showAll", () => {
@@ -237,17 +235,185 @@
         }
     }
 
-    const getCookie = (name: string) => {
-        return document.cookie
-            .split('; ')
-            .find(row => row.startsWith(name + '='))?.split('=')[1]
-    }
+    // Arrow keys move a focus ring through the grid, Enter opens the photo,
+    // X selects it, Escape stops selecting. Inactive while a slider, the map or
+    // a text field has the keyboard.
+    const gridKeyDown = (e: KeyboardEvent) => {
+        if (isPhotoModalOpen || onThisDayOpen || mapOpen || totalPhotos === 0) return;
+        const target = e.target as HTMLElement | null;
+        if (target && (target.closest('input, textarea, select, [role="menu"]'))) return;
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-    // Persist settings for a year; without max-age these were session cookies and
-    // were lost whenever the browser was closed.
-    const setCookie = (key: string, value: string) => {
-        document.cookie = `${key}=${value}; path=/; max-age=31536000; SameSite=Lax`;
-    }
+        if (e.key === 'Escape') {
+            if (selecting) { e.preventDefault(); stopSelecting(); }
+            focusedIndex = -1;
+            return;
+        }
+        const moves: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -chunkSize, ArrowDown: chunkSize };
+        if (e.key in moves) {
+            e.preventDefault();
+            if (focusedIndex < 0) {
+                // Start on the first photo of the first row fully on screen
+                focusedIndex = Math.min(totalPhotos - 1, Math.max(0, (firstVisibleRow() - 1) * chunkSize));
+            } else {
+                focusedIndex = Math.max(0, Math.min(totalPhotos - 1, focusedIndex + moves[e.key]));
+            }
+            revealPhoto(focusedIndex);
+            return;
+        }
+        if (focusedIndex < 0) return;
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            const photo = photos[focusedIndex];
+            if (photo && !selecting) openModal(photo, focusedIndex);
+            else if (photo) toggleSelected(focusedIndex, false);
+        } else if (e.key === 'x' || e.key === 'X') {
+            e.preventDefault();
+            if (!selecting) selecting = true;
+            toggleSelected(focusedIndex, e.shiftKey);
+        }
+    };
+
+    const firstVisibleRow = (): number => {
+        const el = document.querySelector('.virtual-list-wrapper') as HTMLElement | null;
+        if (!el) return 1;
+        let y = 0;
+        for (let i = 0; i < rowHeights.length; i++) {
+            if (i > 0 && y >= el.scrollTop + 60) return i;
+            y += rowHeights[i];
+        }
+        return Math.max(1, rowHeights.length - 1);
+    };
+
+    // Scroll a photo into view if its row is not (fully) on screen.
+    const revealPhoto = (index: number) => {
+        const row = Math.floor(index / chunkSize) + 1; // +1: spacer row
+        const el = document.querySelector('.virtual-list-wrapper') as HTMLElement | null;
+        if (!el) return;
+        let top = 0;
+        for (let i = 0; i < row; i++) top += rowHeights[i] ?? 0;
+        const bottom = top + (rowHeights[row] ?? 0);
+        const margin = 90; // keep clear of the floating controls
+        if (top >= el.scrollTop + margin && bottom <= el.scrollTop + el.clientHeight - margin) return;
+        jumpToPhotoIndex(index);
+    };
+
+    // --- Pinch to zoom the grid (touch), or pinch on a trackpad (ctrl + wheel) ---
+    let pinchStartDistance = 0;
+    let wheelZoom = 0;
+    const touchDistance = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const onGridTouchStart = (e: TouchEvent) => {
+        if (e.touches.length === 2) pinchStartDistance = touchDistance(e.touches);
+    };
+    const onGridTouchMove = (e: TouchEvent) => {
+        if (e.touches.length !== 2 || pinchStartDistance === 0 || isPhotoModalOpen) return;
+        e.preventDefault();
+        const ratio = touchDistance(e.touches) / pinchStartDistance;
+        // One zoom step per clear pinch; the next step needs a further pinch
+        if (ratio > 1.3) { zoomIn(); pinchStartDistance = touchDistance(e.touches); }
+        else if (ratio < 0.77) { zoomOut(); pinchStartDistance = touchDistance(e.touches); }
+    };
+    const onGridTouchEnd = (e: TouchEvent) => {
+        if (e.touches.length < 2) pinchStartDistance = 0;
+    };
+    const onGridWheel = (e: WheelEvent) => {
+        if (!e.ctrlKey || isPhotoModalOpen) return;
+        e.preventDefault();
+        wheelZoom += e.deltaY;
+        if (wheelZoom < -40) { zoomIn(); wheelZoom = 0; }
+        else if (wheelZoom > 40) { zoomOut(); wheelZoom = 0; }
+    };
+    let gridListenerTarget: HTMLElement | null = null;
+    const addGridListeners = () => {
+        const el = document.getElementById('virtual-list-wrapper');
+        if (!el) return;
+        gridListenerTarget = el;
+        el.addEventListener('touchstart', onGridTouchStart, { passive: true });
+        el.addEventListener('touchmove', onGridTouchMove, { passive: false });
+        el.addEventListener('touchend', onGridTouchEnd);
+        el.addEventListener('touchcancel', onGridTouchEnd);
+        el.addEventListener('wheel', onGridWheel, { passive: false });
+    };
+    const removeGridListeners = () => {
+        const el = gridListenerTarget;
+        if (!el) return;
+        el.removeEventListener('touchstart', onGridTouchStart);
+        el.removeEventListener('touchmove', onGridTouchMove);
+        el.removeEventListener('touchend', onGridTouchEnd);
+        el.removeEventListener('touchcancel', onGridTouchEnd);
+        el.removeEventListener('wheel', onGridWheel);
+    };
+
+    // --- Selection ---------------------------------------------------------------
+    const toggleSelected = (index: number, range: boolean) => {
+        const photo = photos[index];
+        if (!photo) return;
+        const next = new Set(selected);
+        if (range && lastToggledIndex >= 0) {
+            // Shift: select everything between the last toggled photo and this one
+            const [from, to] = [Math.min(lastToggledIndex, index), Math.max(lastToggledIndex, index)];
+            for (let i = from; i <= to; i++) {
+                const p = photos[i];
+                if (p) next.add(p.guid);
+            }
+        } else if (next.has(photo.guid)) {
+            next.delete(photo.guid);
+        } else {
+            next.add(photo.guid);
+        }
+        selected = next;
+        lastToggledIndex = index;
+    };
+
+    const startSelecting = (index: number = -1) => {
+        selecting = true;
+        handleCloseAllModalsNow();
+        if (index >= 0) toggleSelected(index, false);
+    };
+
+    const stopSelecting = () => {
+        selecting = false;
+        selected = new Set();
+        lastToggledIndex = -1;
+    };
+
+    const runSelectionAction = async (action: () => Promise<void>, exitAfter: boolean) => {
+        if (selectionBusy) return;
+        selectionBusy = true;
+        try {
+            await action();
+            if (exitAfter) stopSelecting();
+        } catch (e) {
+            console.error(e);
+            alert((e as Error).message || 'Something went wrong');
+        } finally {
+            selectionBusy = false;
+        }
+    };
+
+    const favoriteSelected = () => runSelectionAction(async () => {
+        const makeFavorite = !allSelectedFavorites;
+        const guids = selectedPhotos.map(p => p.guid);
+        await bulk(makeFavorite ? 'favorite' : 'unfavorite', guids);
+        const set = new Set(guids);
+        photos = photos.map(p => p && set.has(p.guid) ? { ...p, isFavorite: makeFavorite } : p);
+        chunkedPhotos = chunkArray(photos, chunkSize);
+        // Unfavorited photos leave the Favorites view
+        if (currentView === 'favorites' && !makeFavorite) await refreshMetadata('keep');
+    }, currentView === 'favorites' && allSelectedFavorites);
+
+    const trashSelected = () => runSelectionAction(async () => {
+        await bulk(currentView === 'trash' ? 'restore' : 'trash', selectedPhotos.map(p => p.guid));
+        await refreshMetadata('keep');
+    }, true);
+
+    const downloadSelected = () => runSelectionAction(async () => {
+        await downloadMany(selectedPhotos.map(p => p.guid));
+    }, true);
+
+    const shareSelected = () => runSelectionAction(async () => {
+        await shareMany(selectedPhotos);
+    }, true);
 
     // Resets fadeout animation on element
     const resetClass = (el: HTMLElement, className: string) => {
@@ -296,9 +462,13 @@
     const zoomIn = () => {
         updateMaxChunkSize();
         if (chunkSize - minChunkSize > 0) {
+            // Keep the photo in the middle of the screen in view across the zoom
+            const anchor = datepickerIndex;
             chunkSize -= 2;
             setCookie('mphotos-zoomLevel', chunkSize.toString());
+            updateThumbSize();
             rebuildRows();
+            jumpToPhotoIndex(anchor);
         }
     }
     
@@ -306,9 +476,13 @@
     const zoomOut = () => {
         updateMaxChunkSize();
         if (chunkSize < maxChunkSize) {
+            // Keep the photo in the middle of the screen in view across the zoom
+            const anchor = datepickerIndex;
             chunkSize += 2;
             setCookie('mphotos-zoomLevel', chunkSize.toString());
+            updateThumbSize();
             rebuildRows();
+            jumpToPhotoIndex(anchor);
         }
     }
 
@@ -404,11 +578,6 @@
         isFingerDown = false;
     }
 
-    // Handles closing the photo slider modal
-    const handleClosePhotoSlider = () => {
-        isPhotoModalOpen = false;
-    }
-
     // Handles closing all modals
     const handleCloseAllModals = () => {
         if (isFingerDown && closeAllModalsFromParent == false) {
@@ -422,6 +591,19 @@
         }
     }
 
+    // Close menus right away (not tied to a finger being down)
+    const handleCloseAllModalsNow = () => {
+        closeAllModalsFromParent = true;
+        setTimeout(() => { closeAllModalsFromParent = false; }, 10);
+    };
+
+    // Slider closed: keep the grid on the photo that was shown last
+    const handleSliderClosed = () => {
+        isPhotoModalOpen = false;
+        if (focusedIndex >= 0) focusedIndex = sliderIndex;
+        if (sliderIndex >= 0 && sliderIndex < totalPhotos) revealPhoto(sliderIndex);
+    };
+
     function cancelScrollDebounce() {
         if (scrollDebounceTimer) clearTimeout(scrollDebounceTimer);
         scrollDebounceTimer = null;
@@ -429,7 +611,8 @@
 
     onDestroy(() => {
         cancelScrollDebounce();
-        Object.values(blobUrlCache).forEach(url => URL.revokeObjectURL(url));
+        loopClips.destroy();
+        removeGridListeners();
     });
 
     function onScrollSettled(start: number, end: number) {
@@ -447,8 +630,8 @@
                 }
             }
         }
-        visibleBlobGuids = new Set(visibleSidecars);
-        visibleSidecars.forEach(guid => preloadBlobUrl(guid));
+        loopClips.visible = new Set(visibleSidecars);
+        visibleSidecars.forEach(guid => loopClips.preload(guid));
         const oldPlaying = activePlayingVideoGuids;
         const newPlaying = visible.slice(0, 5);
         activePlayingVideoGuids = newPlaying;
@@ -570,35 +753,24 @@
             if (types.length > 0) params.set('types', types.join(','));
         }
         if (order === 'asc') params.set('order', 'asc');
+        if (cameraFilter) params.set('camera', cameraFilter);
+        if (areaBbox) params.set('bbox', areaBbox.map(n => n.toFixed(5)).join(','));
         return params;
     }
 
     // Fetch a single metadata range from the server.
     // Returns null if the response is stale (filters/order changed while in flight).
-    const requestRange = async (rangeIndex: number, version: number): Promise<MetadataRangeResponse | null> => {
+    const requestRange = async (rangeIndex: number, version: number): Promise<RangeResult | null> => {
         const params = metadataParams();
         params.set('range', rangeIndex.toString());
         params.set('size', rangeSize.toString());
-        try {
-            const response = await fetch(`/api/metadata?${params.toString()}`, {
-                method: 'GET',
-                headers: { 'content-type': 'application/json' }
-            });
-            if (!response.ok) {
-                console.error("Failed to fetch photo metadata, status:", response.status);
-                return null;
-            }
-            const data: MetadataRangeResponse = await response.json();
-            if (version !== dataVersion) return null;   // Superseded by a filter/sort change
-            return data;
-        } catch (e) {
-            console.error("Failed to fetch photo metadata:", e);
-            return null;
-        }
+        const data = await fetchRange(params);
+        if (!data || version !== dataVersion) return null;   // Failed, or superseded by a filter/sort change
+        return data;
     };
 
     // Replace all client-side state with a fresh snapshot from the server
-    const applySnapshot = (data: MetadataRangeResponse) => {
+    const applySnapshot = (data: RangeResult) => {
         totalPhotos = data.total;
         rangeSize = data.rangeSize;
         dateIndex = data.dateIndex;
@@ -609,7 +781,7 @@
     };
 
     // Store the photos of a fetched range in the dense photo array
-    const applyRangeData = (data: MetadataRangeResponse) => {
+    const applyRangeData = (data: RangeResult) => {
         const start = data.rangeIndex * data.rangeSize;
         for (let i = 0; i < data.photos.length; i++) {
             photos[start + i] = data.photos[i];
@@ -620,7 +792,7 @@
 
     // Apply a range that was fetched while scrolling. If the library size changed
     // in the meantime (e.g. new photos were indexed), fall back to a full snapshot.
-    const applyRange = (data: MetadataRangeResponse) => {
+    const applyRange = (data: RangeResult) => {
         if (data.total !== totalPhotos || data.rangeSize !== rangeSize) {
             applySnapshot(data);
             return;
@@ -663,15 +835,19 @@
     };
 
     // Reload metadata from scratch; used on initial load and when filters or sort order change
-    const refreshMetadata = async (mode: 'initial' | 'filters' | 'sort'): Promise<void> => {
+    // 'keep' reloads in place (after trashing/restoring photos) without jumping to the top.
+    const refreshMetadata = async (mode: 'initial' | 'filters' | 'sort' | 'keep'): Promise<void> => {
         const version = ++dataVersion;
         pendingRanges.clear();
         loadedRanges.clear();
         const data = await requestRange(0, version);
         if (!data || version !== dataVersion) return;
         applySnapshot(data);
+        focusedIndex = Math.min(focusedIndex, totalPhotos - 1);
 
-        if (mode !== 'initial' && totalPhotos > 0) {
+        if (mode === 'keep') {
+            fetchVisibleRanges(currentStartPhotoIndex, currentEndPhotoIndex);
+        } else if (mode !== 'initial' && totalPhotos > 0) {
             // Jump to the top of the (new) list
             setTimeout(() => {
                 scrollToIndex = 0;
@@ -711,6 +887,63 @@
         setCookie('mphotos-filterLivePhotos', filterLivePhotos.toString());
     }
 
+    const selectView = (view: View) => {
+        if (view === 'places') {
+            openMap();
+            return;
+        }
+        mapOpen = false;
+        if (selecting) stopSelecting();
+        currentView = view;
+        if (view === 'library') setFilters(true, true, false, false, true, false);
+        if (view === 'favorites') setFilters(true, true, true, false, true, false);
+        if (view === 'trash') {
+            // Area and camera filters do not apply to the trash
+            areaBbox = null;
+            cameraFilter = null;
+            setFilters(false, false, false, false, false, true);
+        }
+        refreshMetadata('filters');
+    };
+
+    // The grid's type/favorite filters (not area/camera/trash), for the map counts
+    $: mapFilters = (() => {
+        const p = new URLSearchParams();
+        if (currentView === 'favorites' || filterFavorites) p.set('fav', '1');
+        if (!filterAll) {
+            const types: string[] = [];
+            if (filterPhotos) types.push('photo');
+            if (filterLivePhotos) types.push('live');
+            if (filterVideos) types.push('video');
+            if (filterShortVideos) types.push('short-video');
+            if (types.length > 0) p.set('types', types.join(','));
+        }
+        return p.toString();
+    })();
+
+    const openMap = async () => {
+        if (selecting) stopSelecting();
+        handleCloseAllModalsNow();
+        if (!MapView) MapView = (await import('$components/MapView.svelte')).default;
+        mapOpen = true;
+    };
+
+    const showArea = (bbox: [number, number, number, number]) => {
+        areaBbox = bbox;
+        mapOpen = false;
+        if (currentView === 'trash') {
+            selectView('library');
+        } else {
+            refreshMetadata('filters');
+        }
+    };
+
+    const setCameraFilter = (camera: string | null) => {
+        cameraFilter = camera;
+        if (camera && currentView === 'trash') selectView('library');
+        else refreshMetadata('filters');
+    };
+
     const togglePlayLivePhotos = () => {
         playLivePhotos = !playLivePhotos;
         if (!playLivePhotos) {
@@ -729,9 +962,26 @@
     <PhotoSlider 
         photos={photos} 
         photoIndex={currentPhotoIndex} 
-        closeModal={handleClosePhotoSlider} 
+        closeModal={handleSliderClosed} 
+        onIndexChange={(i) => sliderIndex = i}
+        shareSupported={shareSupported}
         nrToPreload={2}
         ensurePhotoLoaded={(index) => ensureRangesForPhotos(index, index)} />
+{/if}
+{#if onThisDayOpen}
+    <PhotoSlider
+        photos={onThisDay}
+        photoIndex={onThisDayIndex}
+        closeModal={() => onThisDayOpen = false}
+        shareSupported={shareSupported}
+        nrToPreload={2} />
+{/if}
+{#if mapOpen && MapView}
+    <svelte:component this={MapView}
+        initialBbox={areaBbox}
+        filters={mapFilters}
+        on:close={() => mapOpen = false}
+        on:showArea={(e) => showArea(e.detail)} />
 {/if}
 <Options
     currentChunkSize={chunkSize}
@@ -763,7 +1013,11 @@
     togglePlayLivePhotosCallback={() => {
         togglePlayLivePhotos();
     }}
+    camera={cameraFilter}
+    cameraCallback={setCameraFilter}
+    selectCallback={() => startSelecting()}
 />
+{#if initialLoaded}
 <DatePicker 
     dateIndex={dateIndex} 
     photoIndex={datepickerIndex} 
@@ -771,11 +1025,26 @@
     on:setScroll={(e) => {jumpToPhotoIndex(e.detail)}}
     closeFromParent={closeAllModalsFromParent}
 />
+{/if}
+<TopChips
+    onThisDay={currentView === 'library' && !areaBbox && !cameraFilter ? onThisDay : []}
+    areaActive={!!areaBbox}
+    camera={cameraFilter}
+    closeFromParent={closeAllModalsFromParent}
+    on:open={(e) => { onThisDayIndex = e.detail.index; onThisDayOpen = true; }}
+    on:clearArea={() => { areaBbox = null; refreshMetadata('filters'); }}
+    on:clearCamera={() => setCameraFilter(null)}
+    on:editArea={openMap}
+/>
 
 <div id="virtual-list-wrapper">
-    {#if chunkedPhotos.length === 0}
+    {#if !initialLoaded}
+        <div class="loading" aria-label="Loading photos"></div>
+    {:else if chunkedPhotos.length === 0}
         <div class="no-photos-available glass">
-            <p>{trashHighlighted ? 'Trash is empty' : favoritesHighlighted ? 'No favorites yet' : 'No photos match this filter'}</p>
+            <p>{areaBbox || cameraFilter ? 'No photos match this filter'
+                : currentView === 'trash' ? 'Trash is empty'
+                : currentView === 'favorites' ? 'No favorites yet' : 'No photos match this filter'}</p>
         </div>
     {:else}
     <div id="virtual-list-container">
@@ -794,51 +1063,30 @@
             >
 
         <div slot="item" let:index let:style {style}>
-            <table style="width: 100%; height: 100%; table-layout: fixed;">
-                <tbody>
-                    <tr style="text-align:center;">
-                        {#each chunkedPhotos[index] as currentPhotoMeta, itemIndex}
-                            <td style="">
-                                {#if currentPhotoMeta}
-                                <a on:click={() => openModal(currentPhotoMeta, (index-1)*chunkSize + itemIndex)} href='/'>
-                                    <div style="position: relative; display: inline-block;">
-                                        {#if currentPhotoMeta.sidecarGuid && chunkSize <= 5 && blobUrlCache[currentPhotoMeta.sidecarGuid]}
-                                            <video 
-                                            id={currentPhotoMeta.guid}
-                                            muted autoplay={playLivePhotos} loop playsinline preload="none"
-                                            poster="api/photos/{currentPhotoMeta.guid}/thumb"
-                                            src={blobUrlCache[currentPhotoMeta.sidecarGuid]}
-                                            class:square-thumb={showSquareThumbs}
-                                            style="--row-height: {(rowHeights[index] ?? 80)-2}px;"
-                                            ></video>
-                                        {:else}
-                                            <img 
-                                            id={currentPhotoMeta.guid}
-                                            src={currentPhotoMeta.type === 'live-photo-video'? `api/photos/${currentPhotoMeta.referenceGuid}/thumb` : `api/photos/${currentPhotoMeta.guid}/thumb`}
-                                            alt={currentPhotoMeta.dateTaken}
-                                            class:square-thumb={showSquareThumbs}
-                                            style="--row-height: {(rowHeights[index] ?? 80)-2}px;"
-                                            >
-                                        {/if}
-                                        {#if currentPhotoMeta.type === 'video' || currentPhotoMeta.type === 'short-video'}
-                                            {#if currentPhotoMeta.lengthSeconds}
-                                            <span class="video-duration-overlay">
-                                                {formatDuration(currentPhotoMeta.lengthSeconds)}
-                                            </span>
-                                            {/if}
-                                        {/if}
-                                        {#if currentPhotoMeta.isFavorite}
-                                            <span class="video-duration-overlay favorite-icon">
-                                            </span>
-                                        {/if}
-                                    </div>
-                                </a>
-                                {/if}
-                            </td>
-                        {/each}
-                    </tr>
-                </tbody>
-            </table>
+            <div class="grid-row" style="--columns: {chunkSize}">
+                {#each chunkedPhotos[index] as currentPhotoMeta, itemIndex}
+                    {@const photoIndex = (index-1)*chunkSize + itemIndex}
+                    <div class="cell">
+                        {#if currentPhotoMeta}
+                            <PhotoTile
+                                photo={currentPhotoMeta}
+                                rowHeight={rowHeights[index] ?? 80}
+                                cellWidth={cellWidth}
+                                square={showSquareThumbs}
+                                size={thumbSize}
+                                loopUrl={currentPhotoMeta.sidecarGuid && chunkSize <= 5 ? blobUrlCache[currentPhotoMeta.sidecarGuid] : undefined}
+                                autoplay={playLivePhotos}
+                                selecting={selecting}
+                                selected={selected.has(currentPhotoMeta.guid)}
+                                focused={focusedIndex === photoIndex}
+                                on:open={() => openModal(currentPhotoMeta, photoIndex)}
+                                on:toggle={(e) => { if (!selecting) startSelecting(); toggleSelected(photoIndex, e.detail.shift); }}
+                                on:longpress={() => { if (!selecting) startSelecting(photoIndex); else toggleSelected(photoIndex, true); }}
+                            />
+                        {/if}
+                    </div>
+                {/each}
+            </div>
         </div>
 
         </VirtualList>
@@ -846,39 +1094,21 @@
     {/if}
 </div>
 
-<nav class="bottom-bar glass" aria-label="Views" style="--active: {activeView}">
-    <span class="indicator" aria-hidden="true"></span>
-    <button class="view-button" class:active={libraryHighlighted} aria-pressed={libraryHighlighted}
-        on:click={() => {
-            libraryHighlighted = true;
-            favoritesHighlighted = false;
-            trashHighlighted = false;
-            setFilters(true, true, false, false, true, false);
-            refreshMetadata('filters'); }}
-        aria-label="Library">
-        <span class="view-icon glass-icon" style="--icon: url('/library.svg')"></span>
-    </button>
-    <button class="view-button" class:active={favoritesHighlighted} aria-pressed={favoritesHighlighted}
-        on:click={() => {
-            libraryHighlighted = false;
-            favoritesHighlighted = true;
-            trashHighlighted = false;
-            setFilters(true, true, true, false, true, false);
-            refreshMetadata('filters'); }}
-        aria-label="Favorites">
-        <span class="view-icon glass-icon" style="--icon: url('/favorite.svg')"></span>
-    </button>
-    <button class="view-button" class:active={trashHighlighted} aria-pressed={trashHighlighted}
-        on:click={() => { 
-            libraryHighlighted = false;
-            favoritesHighlighted = false;
-            trashHighlighted = true;
-            setFilters(false, false, false, false, false, true);
-            refreshMetadata('filters'); }}
-        aria-label="Trash">
-        <span class="view-icon glass-icon" style="--icon: url('/deleted.svg')"></span>
-    </button>
-</nav>
+{#if selecting}
+    <SelectionBar
+        count={selectedPhotos.length}
+        allFavorites={allSelectedFavorites}
+        inTrash={currentView === 'trash'}
+        canShare={shareSupported}
+        busy={selectionBusy}
+        on:favorite={favoriteSelected}
+        on:trash={trashSelected}
+        on:download={downloadSelected}
+        on:share={shareSelected}
+        on:cancel={stopSelecting} />
+{:else}
+    <BottomBar active={mapOpen ? 'places' : currentView} raised={mapOpen} on:select={(e) => selectView(e.detail)} />
+{/if}
 
 <style>
     .bg-black {
@@ -904,48 +1134,34 @@
         right: 0;
     }
 
-    .video-duration-overlay {
+    /* One row of the grid: equal columns, photos centered in each */
+    .grid-row {
+        display: grid;
+        grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+        height: 100%;
+        width: 100%;
+    }
+    .cell {
+        display: flex;
+        justify-content: center;
+        align-items: flex-start;
+        min-width: 0;
+    }
+
+    /* Small spinner while the library loads (the first load after a restart rescans it) */
+    .loading {
         position: absolute;
-        right: 2px;
-        bottom: 2px;
-        background: rgba(0,0,0,0.45);
-        color: #fff;
-        font-family: var(--font-ui);
-        font-size: 11px;
-        font-weight: 500;
-        font-variant-numeric: tabular-nums;
-        padding: 1px 5px;
-        border-radius: 6px;
-        z-index: 3;
-        pointer-events: none;
+        top: 50%;
+        left: 50%;
+        width: 28px;
+        height: 28px;
+        margin: -14px 0 0 -14px;
+        border-radius: 50%;
+        border: 2.5px solid rgba(127, 127, 127, 0.25);
+        border-top-color: rgba(127, 127, 127, 0.8);
+        animation: spin 0.9s linear infinite;
     }
-
-    td a img {
-        max-height: var(--row-height);
-        border-radius: 5px;
-        max-width: 100%;
-        vertical-align: top;
-    }
-    
-    td a img.square-thumb {
-        object-fit: cover;
-        width: var(--row-height);
-        height: var(--row-height);
-    }
-
-    td a video {
-        max-height: var(--row-height);
-        border-radius: 5px;
-        max-width: 100%;
-        vertical-align: top;
-        object-fit: contain;
-    }
-
-    td a video.square-thumb {
-        object-fit: cover;
-        width: var(--row-height);
-        height: var(--row-height);
-    }
+    @keyframes spin { to { transform: rotate(360deg); } }
 
     .no-photos-available {
         position: absolute;
@@ -958,64 +1174,5 @@
         text-align: center;
     }
     .no-photos-available p { margin: 0; }
-
-    /* Three views in one pill; the highlight slides to the active one */
-    .bottom-bar {
-        position: fixed;
-        left: 50%;
-        bottom: max(16px, calc(env(safe-area-inset-bottom, 0px) + 6px));
-        transform: translateX(-50%);
-        display: grid;
-        grid-template-columns: repeat(3, 56px);
-        padding: 4px;
-        border-radius: 26px;
-        z-index: 2;
-    }
-
-    .indicator {
-        position: absolute;
-        top: 4px;
-        left: 4px;
-        width: 56px;
-        height: 44px;
-        border-radius: 22px;
-        background: var(--glass-active);
-        transform: translateX(calc(var(--active) * 56px));
-        transition: transform 220ms var(--ease-out);
-    }
-
-    .view-button {
-        position: relative;
-        height: 44px;
-        border: none;
-        border-radius: 22px;
-        background: none;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        cursor: pointer;
-    }
-
-    .view-icon {
-        width: 24px;
-        height: 24px;
-        background: var(--icon) no-repeat center / contain;
-        opacity: 0.6;
-        transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
-    }
-    .view-button:hover .view-icon { opacity: 0.85; }
-    .view-button.active .view-icon { opacity: 1; }
-    .view-button:active .view-icon { transform: scale(0.9); }
-
-    .favorite-icon {
-        background: url('/favorite-checked.svg') no-repeat center;
-        background-size: contain;
-        top: 2px;
-        left: 2px;
-        right: auto;
-        bottom: auto;
-        width: 20px;
-        height: 20px;
-    }
 
 </style>

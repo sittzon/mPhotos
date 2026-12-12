@@ -4,6 +4,7 @@
     import { cubicOut } from 'svelte/easing';
     import FilterOptions from './FilterOptions.svelte';
     import { unfold } from '$lib/transitions';
+    import { fetchCameras } from '$lib/client/api';
 
     export let currentChunkSize: number = 5;
     export let minChunkSize: number = 3;
@@ -22,10 +23,22 @@
     export let isShortVideosFiltered: boolean = false;
     export let isLivePhotosFiltered: boolean = false;
     export let isPhotosFiltered: boolean = false;
+    export let camera: string | null = null;
+    export let cameraCallback: (camera: string | null) => void = () => {};
+    export let selectCallback: () => void = () => {};
 
     let container: HTMLElement;
     let isOpen: boolean = false;
     let isFilterOpen: boolean = false;
+    let isCameraOpen: boolean = false;
+    let cameras: { camera: string; count: number }[] | null = null;
+    const fmt = new Intl.NumberFormat('sv-SE');
+
+    const toggleCameras = async () => {
+        isCameraOpen = !isCameraOpen;
+        // Cameras are read in the background after indexing, so refresh each time
+        if (isCameraOpen) cameras = await fetchCameras();
+    };
     let isSortedByLatest: boolean = true;
     $: isMaxChunkSize = currentChunkSize >= maxChunkSize;
     $: isMinChunkSize = currentChunkSize <= minChunkSize;
@@ -38,11 +51,12 @@
     const close = () => {
         isOpen = false;
         isFilterOpen = false;
+        isCameraOpen = false;
     };
 
     const toggle = () => {
         isOpen = !isOpen;
-        if (!isOpen) isFilterOpen = false;
+        if (!isOpen) { isFilterOpen = false; isCameraOpen = false; }
     };
 
     // Close on a click outside the menu, or on Escape
@@ -81,6 +95,11 @@
 
     {#if isOpen}
         <div class="menu glass" in:unfold out:unfold={{ out: true, duration: 220 }} role="menu">
+            <div class="group">
+                <button class="item" role="menuitem" on:click={() => { close(); selectCallback(); }}>
+                    <span class="icon glass-icon" style="--icon: url('/select.svg')"></span>Select photos
+                </button>
+            </div>
             <div class="group">
                 <button class="item" role="menuitem" disabled={isMinChunkSize} on:click={zoomInCallback}>
                     <span class="icon glass-icon" style="--icon: url('/zoom-in.svg')"></span>Zoom in
@@ -125,6 +144,32 @@
                             isLivePhotosFiltered={isLivePhotosFiltered}
                             isPhotosFiltered={isPhotosFiltered}
                         />
+                    </div>
+                {/if}
+                <button class="item" aria-expanded={isCameraOpen} on:click={toggleCameras}>
+                    <span class="icon glass-icon" style="--icon: url('/camera.svg')"></span>Camera
+                    <span class="summary">{camera ?? 'Any'}</span>
+                    <span class="chevron" class:turned={isCameraOpen} aria-hidden="true"></span>
+                </button>
+                {#if isCameraOpen}
+                    <div class="camera-list" transition:slide={{ duration: 160, easing: cubicOut }}>
+                        <button class="item sub" role="menuitemradio" aria-checked={camera === null} on:click={() => cameraCallback(null)}>
+                            Any camera
+                            {#if camera === null}<span class="check" aria-hidden="true"></span>{/if}
+                        </button>
+                        {#if cameras === null}
+                            <div class="item sub muted">Loading…</div>
+                        {:else if cameras.length === 0}
+                            <div class="item sub muted">No camera information yet</div>
+                        {:else}
+                            {#each cameras as c}
+                                <button class="item sub" role="menuitemradio" aria-checked={camera === c.camera} on:click={() => cameraCallback(c.camera)}>
+                                    <span class="name">{c.camera}</span>
+                                    <span class="summary">{fmt.format(c.count)}</span>
+                                    {#if camera === c.camera}<span class="check" aria-hidden="true"></span>{/if}
+                                </button>
+                            {/each}
+                        {/if}
                     </div>
                 {/if}
             </div>
@@ -227,7 +272,21 @@
         margin-left: auto;
         color: var(--glass-muted);
         font-size: 13px;
+        max-width: 110px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
     }
+    .summary + .check { margin-left: 10px; }
+
+    /* Camera choices, indented under their heading */
+    .camera-list { max-height: 240px; overflow-y: auto; }
+    .item.sub { padding-left: 42px; font-size: 14px; }
+    .item.sub .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+    .item.sub .summary { flex: none; max-width: none; }
+    .item.muted { color: var(--glass-muted); cursor: default; }
+    .item.muted:hover { background: none; }
 
     .chevron {
         width: 7px;

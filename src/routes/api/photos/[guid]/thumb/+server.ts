@@ -4,13 +4,21 @@ import path from 'path';
 import { env } from '$env/dynamic/private'
 import { getStatEtag, isNotModified, mediaCacheHeaders, MEDIA_CACHE_CONTROL } from '$helpers/cachehelper';
 import { isGuid } from '$helpers/filehelper';
+import { getThumbVariant } from '$lib/server/media';
 
 const thumbsDir = env.GENERATED_THUMBNAILS || '/thumbs';
 
-export const GET: RequestHandler = async ({ request, params }) => {
+// GET /api/photos/<guid>/thumb[?s=s|l]: grid thumbnail. s = small (dense grids),
+// l = large (zoomed-in grids on big screens); default is the regular thumbnail.
+// Falls back to the regular thumbnail while a variant cannot be made.
+export const GET: RequestHandler = async ({ request, params, url }) => {
     const guid = params.guid;
     if (!isGuid(guid)) return new Response('Not found', { status: 404 });
-    const fileName = path.join(thumbsDir, guid.substring(0, 2), guid.substring(2, 4), guid + '.webp');
+    const size = url.searchParams.get('s');
+    let fileName = path.join(thumbsDir, guid.substring(0, 2), guid.substring(2, 4), guid + '.webp');
+    if (size === 's' || size === 'l') {
+        fileName = (await getThumbVariant(guid, size)) ?? fileName;
+    }
     const stat = await fs.stat(fileName).catch(() => null);
     if (!stat) return new Response('Not found', { status: 404 });
     const etag = getStatEtag(stat);

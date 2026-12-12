@@ -1,14 +1,16 @@
 <script lang="ts">
   import { onMount, onDestroy  } from "svelte";
-  import type { PhotoModel }from "$api";
-  import ThumbnailStrip from '$components/ThumbnailStrip.svelte';
+  import type { PhotoInfo, PhotoModel }from "$api";
   import { slide } from 'svelte/transition';
+  import { toggle, downloadOne, shareMany, fetchInfo } from '$lib/client/api';
 
   export let photos: Array<PhotoModel | undefined> = [];
   export let closeModal = () => {}; // Feedback close to parent
   export let photoIndex: number = 0; // Start index in photos array
   export let nrToPreload: number = 1; // Number of photos to preload on each side
   export let ensurePhotoLoaded: ((index: number) => void) | undefined = undefined; // Ask parent to fetch metadata for a photo index not loaded yet
+  export let onIndexChange: ((index: number) => void) | undefined = undefined; // Tell the parent which photo is shown
+  export let shareSupported: boolean = false;
 
   let currentIndex = photoIndex;
   // Clamp preload count so wrapped indexes never collide (keyed each blocks require unique keys)
@@ -16,6 +18,72 @@
   $: preloadIndexes = Array.from({ length: preloadCount * 2 + 1 }, (_, i) => wrap(currentIndex - preloadCount + i));
   $: preloadPhotos = preloadIndexes.map(i => photos[i]);
   $: currentPhoto = photos[currentIndex] ?? null;
+  $: onIndexChange?.(currentIndex);
+
+  // Full-resolution image, loaded once the photo is zoomed in (the slider shows the
+  // 1200px medium image otherwise). HEIC is converted by the server.
+  let fullSrc: Record<string, string> = {};
+  let loadingFull = new Set<string>();
+  $: if (scale > 1.3 && currentPhoto && currentPhoto.type === 'photo') loadFull(currentPhoto.guid);
+  function loadFull(guid: string) {
+    if (fullSrc[guid] || loadingFull.has(guid)) return;
+    loadingFull.add(guid);
+    const img = new Image();
+    img.onload = () => { fullSrc = { ...fullSrc, [guid]: img.src }; loadingFull.delete(guid); };
+    img.onerror = () => loadingFull.delete(guid);
+    img.src = `/api/photos/${guid}/full`;
+  }
+
+  // Camera, lens and position for the details panel
+  let info: PhotoInfo | null = null;
+  let infoGuid: string | null = null;
+  $: if (isDetailsShown && currentPhoto && infoGuid !== currentPhoto.guid) loadInfo(currentPhoto.guid);
+  async function loadInfo(guid: string) {
+    infoGuid = guid;
+    info = null;
+    const result = await fetchInfo(guid);
+    if (infoGuid === guid) info = result;
+  }
+
+  // Mouse: double-click zooms in (and back out), dragging pans while zoomed
+  let mouseDrag: { x: number; y: number; tx: number; ty: number } | null = null;
+  function onDoubleClick(e: MouseEvent) {
+    if (isVideoPlaying) return;
+    if (scale > 1) {
+      scale = 1; translateX = 0; translateY = 0; lastTranslateX = 0; lastTranslateY = 0;
+    } else {
+      scale = 2.5;
+    }
+    animating = true;
+  }
+  function onMouseDown(e: MouseEvent) {
+    if (scale <= 1 || e.button !== 0) return;
+    e.preventDefault();
+    animating = false;
+    mouseDrag = { x: e.clientX, y: e.clientY, tx: translateX, ty: translateY };
+  }
+  function onMouseMove(e: MouseEvent) {
+    if (!mouseDrag) return;
+    const limitX = (viewportWidth * (scale - 1)) / (2 * scale);
+    const limitY = (window.innerHeight * (scale - 1)) / (2 * scale);
+    translateX = Math.max(-limitX, Math.min(limitX, mouseDrag.tx + (e.clientX - mouseDrag.x) / scale));
+    translateY = Math.max(-limitY, Math.min(limitY, mouseDrag.ty + (e.clientY - mouseDrag.y) / scale));
+  }
+  function onMouseUp() {
+    if (!mouseDrag) return;
+    mouseDrag = null;
+    lastTranslateX = translateX;
+    lastTranslateY = translateY;
+  }
+
+  let sharing = false;
+  async function shareCurrent() {
+    if (!currentPhoto || sharing) return;
+    sharing = true;
+    try { await shareMany([currentPhoto]); } catch (e) { console.error(e); } finally { sharing = false; }
+  }
+
+  const coordinate = (n: number, pos: string, neg: string) => `${Math.abs(n).toFixed(4)}° ${n >= 0 ? pos : neg}`;
 
   // Request the metadata of the current and surrounding photos when their range is not loaded yet
   $: ensureLoaded(currentIndex, preloadIndexes);
@@ -459,48 +527,39 @@
     }
   }
 
+  // Optimistic toggle; the server answers with the actual new state.
   const setCurrentAsFavorite = async () => {
-    if (!currentPhoto) return;
-    photos[currentIndex]!.isFavorite = !photos[currentIndex]!.isFavorite;
-
-    await fetch("/api/favorites/" + currentPhoto.guid, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        guid: currentPhoto.guid
-      }),
-    })
-    .then((response) => {
-      if (!response.ok) {
-        throw new Error("Failed to toggle favorite status");
-      }
-    })
+    const photo = photos[currentIndex];
+    if (!photo) return;
+    photo.isFavorite = !photo.isFavorite;
+    photos = photos;
+    try {
+      photo.isFavorite = await toggle('favorites', photo.guid);
+    } catch (e) {
+      photo.isFavorite = !photo.isFavorite;
+      console.error(e);
+    }
+    photos = photos;
   }
 
   const setCurrentToTrash = async () => {
-    if (!currentPhoto) return;
-    photos[currentIndex]!.isTrash = !photos[currentIndex]!.isTrash;
-
-    await fetch("/api/trash/" + currentPhoto.guid, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        guid: currentPhoto.guid
-      }),
-    })
-    .then((response) => {
-      if (!response.ok) {
-        throw new Error("Failed to toggle trash status");
-      }
-    })
+    const photo = photos[currentIndex];
+    if (!photo) return;
+    photo.isTrash = !photo.isTrash;
+    photos = photos;
+    try {
+      photo.isTrash = await toggle('trash', photo.guid);
+    } catch (e) {
+      photo.isTrash = !photo.isTrash;
+      console.error(e);
+    }
+    photos = photos;
   }
 </script>
 
-<div id="slider" on:touchstart={onTouchStart} on:touchmove={onTouchMove} on:touchend={onTouchEnd} role="navigation">
+<svelte:window on:mousemove={onMouseMove} on:mouseup={onMouseUp} />
+<div id="slider" on:touchstart={onTouchStart} on:touchmove={onTouchMove} on:touchend={onTouchEnd}
+  on:dblclick={onDoubleClick} on:mousedown={onMouseDown} class:zoomed={scale > 1} class:dragging={!!mouseDrag} role="navigation">
   {#if scale <= 1 && !isVideoPlaying}
     <button class="arrow left glass fadeout" on:click={prev} aria-label="Previous"><span class="arrow-glyph"></span></button>
     <button class="arrow right glass fadeout" on:click={next} aria-label="Next"><span class="arrow-glyph"></span></button>
@@ -550,7 +609,8 @@
           </div>
         {:else}
           <img
-            src={"api/photos/"+photo.guid+"/medium"}
+            src={fullSrc[photo.guid] ?? "/api/photos/"+photo.guid+"/medium"}
+            draggable="false"
             class="slide 
               {i === preloadCount ? 'current' : i < preloadCount ? 'previous' : 'next'} 
               {animating ? 'animating' : ''}
@@ -588,8 +648,13 @@
         <button 
           class="icon-btn {currentPhoto?.isTrash ? 'trash-on' : 'trash-off'}" 
           on:click={() => setCurrentToTrash()}
-          aria-label="Move to trash">
+          aria-label={currentPhoto?.isTrash ? "Restore from trash" : "Move to trash"}>
         </button>
+        <button class="icon-btn download" on:click={() => currentPhoto && downloadOne(currentPhoto.guid)}
+          aria-label="Download original" title="Download original"></button>
+        {#if shareSupported}
+          <button class="icon-btn share" disabled={sharing} on:click={shareCurrent} aria-label="Share" title="Share"></button>
+        {/if}
       </div>
     </div>
   {/if}
@@ -605,19 +670,30 @@
       </div>
       <div>
         <b>Size:</b>
-        <p>{currentPhoto.sizeKb} Kb</p>
+        <p>{currentPhoto.sizeKb >= 1024 ? (currentPhoto.sizeKb / 1024).toFixed(1) + ' MB' : currentPhoto.sizeKb + ' KB'}</p>
       </div>
+      {#if info?.camera}
+        <div>
+          <b>Camera:</b>
+          <p>{info.camera}</p>
+        </div>
+      {/if}
+      {#if info?.lens}
+        <div>
+          <b>Lens:</b>
+          <p title={info.lens}>{info.lens}</p>
+        </div>
+      {/if}
+      {#if info?.lat != null && info?.lon != null}
+        <div>
+          <b>Place:</b>
+          <p><a href="https://www.openstreetmap.org/?mlat={info.lat}&mlon={info.lon}#map=15/{info.lat}/{info.lon}"
+            target="_blank" rel="noopener noreferrer">{coordinate(info.lat, 'N', 'S')}, {coordinate(info.lon, 'E', 'W')}</a></p>
+        </div>
+      {/if}
     </div>
   {/if}
-  <!-- {#if scale <= 1 && !isVideoPlaying}
-    <ThumbnailStrip
-      photos={photos}
-      currentIndex={currentIndex}
-      visibleRange={4}
-      closingSlide={closeOnTouchEnd}
-      on:select={(e) => currentIndex = e.detail.index}
-    />
-  {/if} -->
+
 </div>
 
 
@@ -976,6 +1052,13 @@
   .fav-off { background-image: url('/favorite-unchecked.svg'); filter: invert(1); }
   .trash-on { background-image: url('/deleted-filled.svg'); animation: bump 260ms var(--ease-out); }
   .trash-off { background-image: url('/deleted.svg'); filter: invert(1); }
+  .download { background-image: url('/download.svg'); filter: invert(1); }
+  .share { background-image: url('/share.svg'); filter: invert(1); }
+  .icon-btn:disabled { opacity: 0.4; }
+  .details a { color: inherit; text-decoration: underline; text-decoration-color: var(--glass-muted); }
+
+  #slider.zoomed { cursor: grab; }
+  #slider.dragging { cursor: grabbing; }
 
   /* Short confirmation when an item is marked */
   @keyframes bump {

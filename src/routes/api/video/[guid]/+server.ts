@@ -1,5 +1,5 @@
 import type { RequestHandler } from '@sveltejs/kit';
-import { guidToLocation } from '$helpers/filehelper';
+import { findPhoto } from '$lib/server/library';
 import { getStatEtag, isNotModified, MEDIA_CACHE_CONTROL } from '$helpers/cachehelper';
 import { parseRangeHeader } from '$helpers/rangehelper';
 import fs from 'fs';
@@ -21,7 +21,7 @@ function streamResponse(stream: fs.ReadStream, status: number, headers: Record<s
 
 export const GET: RequestHandler = async ({ request, params }) => {
     const guid = params.guid as string;
-    const location = guidToLocation(guid);
+    const location = findPhoto(guid)?.location ?? null;
     if (!location) return new Response('Not found', { status: 404 });
 
     // Confirm that file is video

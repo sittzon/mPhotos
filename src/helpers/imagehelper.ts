@@ -245,7 +245,7 @@ export async function getFileContentHash(filePath: string): Promise<string> {
 // Write generated media to a temp file next to the target and rename it into
 // place, so a failed or interrupted job (crash, redeploy) never leaves a partial
 // or empty file behind that the startup repair would then treat as complete.
-async function writeAtomically(outPath: string, write: (tmpPath: string) => Promise<unknown>): Promise<void> {
+export async function writeAtomically(outPath: string, write: (tmpPath: string) => Promise<unknown>): Promise<void> {
     const tmpPath = `${outPath}.${crypto.randomUUID()}.tmp`;
     try {
         await write(tmpPath);
@@ -389,4 +389,40 @@ export async function generateVideoLoopClip(videoPath: string, outPath: string):
     } catch (e) {
         throw fail(e);
     }
+}
+
+export interface ExifExtras {
+    lat: number | null;
+    lon: number | null;
+    make: string | null;
+    model: string | null;
+    lens: string | null;
+}
+
+const toCoordinate = (value: unknown, ref: unknown, negativeRef: string): number | null => {
+    const n = typeof value === 'number' ? value : typeof value === 'string' ? parseFloat(value) : NaN;
+    if (!Number.isFinite(n)) return null;
+    const r = typeof ref === 'string' ? ref.trim().toUpperCase() : '';
+    return n > 0 && r.startsWith(negativeRef) ? -n : n;
+};
+
+const tagString = (value: unknown): string | null =>
+    typeof value === 'string' && value.trim() ? value.trim() : null;
+
+// Location and camera of a photo or video, for the map and camera filter.
+export async function readExifExtras(filePath: string): Promise<ExifExtras> {
+    if (!exiftool) exiftool = new ExifTool({ maxProcs: DEFAULT_MAX_PROCS });
+    const tags = await exiftool.read(filePath) as Record<string, unknown>;
+    let lat = toCoordinate(tags.GPSLatitude, tags.GPSLatitudeRef, 'S');
+    let lon = toCoordinate(tags.GPSLongitude, tags.GPSLongitudeRef, 'W');
+    // 0,0 is what some cameras write when they have no fix
+    if (lat === 0 && lon === 0) { lat = null; lon = null; }
+    if (lat == null || lon == null || Math.abs(lat) > 90 || Math.abs(lon) > 180) { lat = null; lon = null; }
+    return {
+        lat,
+        lon,
+        make: tagString(tags.Make),
+        model: tagString(tags.Model),
+        lens: tagString(tags.LensModel) ?? tagString(tags.Lens)
+    };
 }
