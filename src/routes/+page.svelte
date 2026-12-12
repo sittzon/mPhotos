@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { onMount, onDestroy } from "svelte";
+    import { onMount, onDestroy, tick } from "svelte";
     import type { DateIndexEntry, PhotoModel } from "$api";
 	import VirtualList from 'svelte-tiny-virtual-list';
 	import type { ItemsUpdatedEvent } from 'svelte-tiny-virtual-list';
@@ -299,23 +299,179 @@
     };
 
     // --- Pinch to zoom the grid (touch), or pinch on a trackpad (ctrl + wheel) ---
-    let pinchStartDistance = 0;
+    // While pinching, the grid scales live under the fingers (a CSS transform on the
+    // list container). On release it settles on the nearest column count, keeping the
+    // photo that was under the fingers at the same place on screen.
     let wheelZoom = 0;
+    type Pinch = {
+        startDistance: number;
+        originX: number; originY: number;   // pinch midpoint at the start
+        midX: number; midY: number;         // current midpoint
+        scale: number;
+        anchorIndex: number;                // photo under the starting midpoint
+        anchorFraction: number;             // where in its row (0 top .. 1 bottom)
+    };
+    let pinch: Pinch | null = null;
+    let settling = false;
+    // Extra rows the list renders above and below the screen; raised while a pinch
+    // shrinks the grid so the edges are not empty
+    const OVERSCAN = 3;
+    let overscan = OVERSCAN;
+    const setOverscan = async (rows: number) => {
+        if (rows === overscan) return;
+        overscan = rows;
+        await tick();
+        virtualList?.recomputeSizes(0);
+    };
     const touchDistance = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const touchMid = (t: TouchList) => ({ x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 });
+    const listScroller = () => document.querySelector('.virtual-list-wrapper') as HTMLElement | null;
+    const listContainer = () => document.getElementById('virtual-list-container');
+
+    // Allowed column counts: minChunkSize, +2, +2 ... up to maxChunkSize
+    const zoomLevels = (): number[] => {
+        updateMaxChunkSize();
+        const levels: number[] = [];
+        for (let c = minChunkSize; c <= maxChunkSize; c += 2) levels.push(c);
+        if (!levels.includes(chunkSize)) levels.push(chunkSize);
+        return levels.sort((a, b) => a - b);
+    };
+
+    // Photo index and position within its row at a screen point
+    const photoAtPoint = (x: number, y: number): { index: number; fraction: number } => {
+        const scroller = listScroller();
+        const contentY = (scroller?.scrollTop ?? 0) + y;
+        let top = 0;
+        let row = rowHeights.length - 1;
+        for (let i = 0; i < rowHeights.length; i++) {
+            if (contentY < top + rowHeights[i]) { row = i; break; }
+            top += rowHeights[i];
+        }
+        row = Math.max(1, row);
+        const fraction = rowHeights[row] ? Math.min(1, Math.max(0, (contentY - top) / rowHeights[row])) : 0.5;
+        const column = Math.min(chunkSize - 1, Math.max(0, Math.floor(x / (window.innerWidth / chunkSize))));
+        const index = Math.min(totalPhotos - 1, Math.max(0, (row - 1) * chunkSize + column));
+        return { index, fraction };
+    };
+
+    // The transform goes on the list's inner (content) element, so rows rendered
+    // above and below the screen shrink into view. It is set through CSS variables
+    // on the container because the list rewrites the inner element's style.
+    const setPinchStyle = (el: HTMLElement, originX: number, originY: number, dx: number, dy: number, scale: number) => {
+        const scrollTop = listScroller()?.scrollTop ?? 0;
+        el.style.setProperty('--pinch-origin', `${originX}px ${originY + scrollTop}px`);
+        el.style.setProperty('--pinch-transform', `translate(${dx}px, ${dy}px) scale(${scale})`);
+    };
+    const clearPinchStyle = (el: HTMLElement) => {
+        el.style.removeProperty('--pinch-transform');
+    };
+    const setPinchTransition = (el: HTMLElement, on: boolean) => {
+        el.classList.toggle('pinch-settle', on);
+    };
+    const applyPinchTransform = (el: HTMLElement, p: Pinch) =>
+        setPinchStyle(el, p.originX, p.originY, p.midX - p.originX, p.midY - p.originY, p.scale);
+
     const onGridTouchStart = (e: TouchEvent) => {
-        if (e.touches.length === 2) pinchStartDistance = touchDistance(e.touches);
+        if (e.touches.length !== 2 || isPhotoModalOpen || settling || totalPhotos === 0) return;
+        const mid = touchMid(e.touches);
+        const anchor = photoAtPoint(mid.x, mid.y);
+        pinch = {
+            startDistance: touchDistance(e.touches),
+            originX: mid.x, originY: mid.y, midX: mid.x, midY: mid.y,
+            scale: 1,
+            anchorIndex: anchor.index, anchorFraction: anchor.fraction,
+        };
+        const el = listContainer();
+        if (el) { setPinchTransition(el, false); el.classList.add('pinching'); }
     };
+
     const onGridTouchMove = (e: TouchEvent) => {
-        if (e.touches.length !== 2 || pinchStartDistance === 0 || isPhotoModalOpen) return;
+        if (!pinch || e.touches.length !== 2) return;
         e.preventDefault();
-        const ratio = touchDistance(e.touches) / pinchStartDistance;
-        // One zoom step per clear pinch; the next step needs a further pinch
-        if (ratio > 1.3) { zoomIn(); pinchStartDistance = touchDistance(e.touches); }
-        else if (ratio < 0.77) { zoomOut(); pinchStartDistance = touchDistance(e.touches); }
+        const levels = zoomLevels();
+        // How far the scale may go before it resists: down to the densest grid,
+        // up to the most zoomed-in one (with a little rubber band past both)
+        const minScale = chunkSize / levels[levels.length - 1];
+        const maxScale = chunkSize / levels[0];
+        let scale = touchDistance(e.touches) / pinch.startDistance;
+        if (scale > maxScale) scale = maxScale * Math.pow(scale / maxScale, 0.3);
+        if (scale < minScale) scale = minScale * Math.pow(scale / minScale, 0.3);
+        const mid = touchMid(e.touches);
+        pinch = { ...pinch, scale, midX: mid.x, midY: mid.y };
+        const el = listContainer();
+        if (el) applyPinchTransform(el, pinch);
+        if (scale < 0.95) {
+            // Rows needed to cover the screen at this scale (rounded up in steps of 4)
+            const avgRow = rowHeights.length > 1 ? rowHeights.slice(1).reduce((a, b) => a + b, 0) / (rowHeights.length - 1) : 100;
+            const extra = Math.ceil(((windowHeight / scale - windowHeight) / 2) / avgRow) + OVERSCAN;
+            const rows = Math.ceil(extra / 4) * 4;
+            if (rows > overscan) setOverscan(rows);
+        }
     };
-    const onGridTouchEnd = (e: TouchEvent) => {
-        if (e.touches.length < 2) pinchStartDistance = 0;
+
+    const onGridTouchEnd = async (e: TouchEvent) => {
+        if (!pinch || e.touches.length >= 2) return;
+        const p = pinch;
+        pinch = null;
+        const el = listContainer();
+        if (!el) return;
+
+        // Nearest column count to what the fingers asked for; a clear pinch always
+        // moves at least one step
+        const levels = zoomLevels();
+        const wanted = chunkSize / p.scale;
+        let target = levels.reduce((best, c) => Math.abs(c - wanted) < Math.abs(best - wanted) ? c : best, chunkSize);
+        const i = levels.indexOf(chunkSize);
+        if (target === chunkSize && p.scale > 1.15 && i > 0) target = levels[i - 1];
+        if (target === chunkSize && p.scale < 0.87 && i < levels.length - 1) target = levels[i + 1];
+
+        if (target === chunkSize) {
+            // Spring back
+            setPinchTransition(el, true);
+            clearPinchStyle(el);
+            setTimeout(() => { setPinchTransition(el, false); el.classList.remove('pinching'); setOverscan(OVERSCAN); }, 240);
+            return;
+        }
+
+        settling = true;
+        const oldChunk = chunkSize;
+        chunkSize = target;
+        setCookie('mphotos-zoomLevel', chunkSize.toString());
+        updateThumbSize();
+        rebuildRows();
+        await tick();
+
+        // Put the anchor photo's row where the fingers ended
+        const row = Math.floor(p.anchorIndex / chunkSize) + 1;
+        let top = 0;
+        for (let r = 0; r < row; r++) top += rowHeights[r] ?? 0;
+        const scroller = listScroller();
+        if (scroller) {
+            const anchorY = top + (rowHeights[row] ?? 0) * p.anchorFraction;
+            scroller.scrollTop = Math.max(0, anchorY - p.midY);
+        }
+        ensureRangesForPhotos(p.anchorIndex, p.anchorIndex, 1);
+
+        // Start from the size the photos had under the fingers and ease to the new grid
+        const column = p.anchorIndex % chunkSize;
+        const cell = window.innerWidth / chunkSize;
+        const anchorX = column * cell + cell / 2;
+        const startScale = p.scale * chunkSize / oldChunk;
+        setPinchTransition(el, false);
+        setPinchStyle(el, anchorX, p.midY, p.midX - anchorX, 0, startScale);
+        el.getBoundingClientRect(); // commit the start state before animating
+        setPinchTransition(el, true);
+        clearPinchStyle(el);
+        setTimeout(() => {
+            setPinchTransition(el, false);
+            el.classList.remove('pinching');
+            settling = false;
+            setOverscan(OVERSCAN);
+        }, 280);
     };
+
+    // iOS Safari ignores user-scalable=no; stop its page zoom gestures
+    const preventGesture = (e: Event) => e.preventDefault();
     const onGridWheel = (e: WheelEvent) => {
         if (!e.ctrlKey || isPhotoModalOpen) return;
         e.preventDefault();
@@ -333,6 +489,8 @@
         el.addEventListener('touchend', onGridTouchEnd);
         el.addEventListener('touchcancel', onGridTouchEnd);
         el.addEventListener('wheel', onGridWheel, { passive: false });
+        document.addEventListener('gesturestart', preventGesture);
+        document.addEventListener('gesturechange', preventGesture);
     };
     const removeGridListeners = () => {
         const el = gridListenerTarget;
@@ -342,6 +500,8 @@
         el.removeEventListener('touchend', onGridTouchEnd);
         el.removeEventListener('touchcancel', onGridTouchEnd);
         el.removeEventListener('wheel', onGridWheel);
+        document.removeEventListener('gesturestart', preventGesture);
+        document.removeEventListener('gesturechange', preventGesture);
     };
 
     // --- Selection ---------------------------------------------------------------
@@ -455,7 +615,7 @@
     // Update max chunk size based on window width
     // To be run when window is resized, orientation changed or zooming in/out
     const updateMaxChunkSize = () => {
-        maxChunkSize = window.innerWidth > 1200 ? 12 : (window.innerWidth > 800 ? 9 : 7);
+        maxChunkSize = window.innerWidth > 1200 ? 12 : 9;
     }
 
     // Sets new zoom level and updates chunked photos
@@ -834,6 +994,38 @@
         return Promise.all(promises).then(() => undefined);
     };
 
+    // After the first screen has loaded, quietly download the rest of the photo list
+    // (about 12 KB compressed per 200 photos), nearest to the current position first.
+    // Every photo then has its size and colour placeholder before it scrolls into
+    // view, so fast scrolling shows placeholders instead of empty space, and the row
+    // heights are exact. Stops when the filters or sort order change.
+    const PREFETCH_WORKERS = 2;
+    const prefetchAllRanges = (version: number) => {
+        const nextRange = (): number => {
+            const rangeCount = Math.ceil(totalPhotos / rangeSize);
+            const here = Math.floor(Math.max(0, (currentStartPhotoIndex - 1) * chunkSize) / rangeSize);
+            for (let d = 0; d < rangeCount; d++) {
+                for (const r of [here + d, here - d]) {
+                    if (r >= 0 && r < rangeCount && !loadedRanges.has(r) && !pendingRanges.has(r)) return r;
+                }
+            }
+            return -1;
+        };
+        const worker = async () => {
+            // Let the visible ranges and thumbnails go first
+            await new Promise(r => setTimeout(r, 1500));
+            while (version === dataVersion) {
+                const r = nextRange();
+                if (r < 0) return;
+                await ensureRange(r);
+                // A failed request: leave the rest to the normal on-scroll loading
+                if (!loadedRanges.has(r)) return;
+                await new Promise(res => setTimeout(res, 30));
+            }
+        };
+        for (let i = 0; i < PREFETCH_WORKERS; i++) worker();
+    };
+
     // Reload metadata from scratch; used on initial load and when filters or sort order change
     // 'keep' reloads in place (after trashing/restoring photos) without jumping to the top.
     const refreshMetadata = async (mode: 'initial' | 'filters' | 'sort' | 'keep'): Promise<void> => {
@@ -844,6 +1036,7 @@
         if (!data || version !== dataVersion) return;
         applySnapshot(data);
         focusedIndex = Math.min(focusedIndex, totalPhotos - 1);
+        prefetchAllRanges(version);
 
         if (mode === 'keep') {
             fetchVisibleRanges(currentStartPhotoIndex, currentEndPhotoIndex);
@@ -1056,6 +1249,7 @@
             itemSize={rowHeights}
             scrollToAlignment='center'
             scrollToBehaviour='instant'
+            overscanCount={overscan}
             on:itemsUpdated={handleListItemUpdate}
             on:afterScroll={handleAfterScroll}
             {scrollToIndex}
@@ -1121,6 +1315,16 @@
         width: 100dvw;
         height: 100dvh;
         z-index: -1000;
+    }
+
+    /* Live pinch: see setPinchStyle */
+    #virtual-list-container :global(.virtual-list-inner) {
+        transform: var(--pinch-transform, none);
+        transform-origin: var(--pinch-origin, 50% 0);
+    }
+    #virtual-list-container:global(.pinching) :global(.virtual-list-inner) { will-change: transform; }
+    #virtual-list-container:global(.pinch-settle) :global(.virtual-list-inner) {
+        transition: transform 260ms cubic-bezier(0.2, 0.9, 0.3, 1);
     }
 
     #virtual-list-container {

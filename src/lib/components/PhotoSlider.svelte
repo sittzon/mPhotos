@@ -29,9 +29,16 @@
     if (fullSrc[guid] || loadingFull.has(guid)) return;
     loadingFull.add(guid);
     const img = new Image();
-    img.onload = () => { fullSrc = { ...fullSrc, [guid]: img.src }; loadingFull.delete(guid); };
-    img.onerror = () => loadingFull.delete(guid);
     img.src = `/api/photos/${guid}/full`;
+    // Decode off the main thread before swapping it in, and wait for a running zoom
+    // animation to finish, so the swap never stalls a frame mid-animation
+    img.decode()
+      .then(async () => {
+        while (zooming) await new Promise(r => setTimeout(r, 50));
+        fullSrc = { ...fullSrc, [guid]: img.src };
+      })
+      .catch(() => {})
+      .finally(() => loadingFull.delete(guid));
   }
 
   // Camera, lens and position for the details panel
@@ -45,16 +52,82 @@
     if (infoGuid === guid) info = result;
   }
 
-  // Mouse: double-click zooms in (and back out), dragging pans while zoomed
+  // Double-click (mouse) or double-tap (touch) zooms in on that spot, and back out
+  const ZOOM_SCALE = 2.5;
+  const ZOOM_MS = 320;      // keep in step with .zooming in the styles
+  let zooming = false;      // a double-tap/double-click zoom is animating
+  let zoomingTimer: ReturnType<typeof setTimeout> | undefined;
   let mouseDrag: { x: number; y: number; tx: number; ty: number } | null = null;
-  function onDoubleClick(e: MouseEvent) {
+  let lastDoubleTapAt = 0;
+  // Keeps a pan offset inside the zoomed photo, so its edges stop at the screen
+  // edges (a wide photo cannot be dragged up into the black bars above it)
+  let sliderEl: HTMLElement;
+  const shownPhotoSize = (): { w: number; h: number } => {
+    const vw = viewportWidth, vh = window.innerHeight;
+    const img = sliderEl?.querySelector('img.slide.current') as HTMLImageElement | null;
+    if (!img || !img.naturalWidth || !img.naturalHeight) return { w: vw, h: vh };
+    const fit = Math.min(vw / img.naturalWidth, vh / img.naturalHeight);
+    return { w: img.naturalWidth * fit, h: img.naturalHeight * fit };
+  };
+  const clampPan = (tx: number, ty: number, s: number) => {
+    const { w, h } = shownPhotoSize();
+    const limitX = Math.max(0, (w * s - viewportWidth) / (2 * s));
+    const limitY = Math.max(0, (h * s - window.innerHeight) / (2 * s));
+    return { x: Math.max(-limitX, Math.min(limitX, tx)), y: Math.max(-limitY, Math.min(limitY, ty)) };
+  };
+  function toggleZoomAt(clientX: number, clientY: number) {
     if (isVideoPlaying) return;
     if (scale > 1) {
-      scale = 1; translateX = 0; translateY = 0; lastTranslateX = 0; lastTranslateY = 0;
+      scale = 1; translateX = 0; translateY = 0;
     } else {
-      scale = 2.5;
+      // Keep the tapped point under the finger: the transform is scale(s) translate(t),
+      // so a point d from the centre lands at s * (d + t)
+      const dx = clientX - viewportWidth / 2;
+      const dy = clientY - window.innerHeight / 2;
+      const t = clampPan(dx * (1 - ZOOM_SCALE) / ZOOM_SCALE, dy * (1 - ZOOM_SCALE) / ZOOM_SCALE, ZOOM_SCALE);
+      scale = ZOOM_SCALE; translateX = t.x; translateY = t.y;
     }
+    lastScale = scale;
+    lastTranslateX = translateX;
+    lastTranslateY = translateY;
     animating = true;
+    zooming = true;
+    clearTimeout(zoomingTimer);
+    zoomingTimer = setTimeout(() => { zooming = false; }, ZOOM_MS + 50);
+  }
+  function onDoubleClick(e: MouseEvent) {
+    // Touch browsers may also send a dblclick after a double tap, already handled
+    if (Date.now() - lastDoubleTapAt < 800) return;
+    toggleZoomAt(e.clientX, e.clientY);
+  }
+
+  // Touch double tap: two short taps close together in time and place
+  let tapStart: { x: number; y: number; at: number } | null = null;
+  let lastTap: { x: number; y: number; at: number } | null = null;
+  const isControl = (target: EventTarget | null) =>
+    target instanceof Element && !!target.closest('button, a, input, .details, .controls, video');
+  function trackTapStart(e: TouchEvent) {
+    tapStart = e.touches.length === 1 && !isControl(e.target)
+      ? { x: e.touches[0].clientX, y: e.touches[0].clientY, at: Date.now() }
+      : null;
+  }
+  function trackTapMove(e: TouchEvent) {
+    if (!tapStart) return;
+    if (e.touches.length !== 1 || Math.hypot(e.touches[0].clientX - tapStart.x, e.touches[0].clientY - tapStart.y) > 10) tapStart = null;
+  }
+  // Returns true when this touch end completed a double tap
+  function trackTapEnd(e: TouchEvent): boolean {
+    const start = tapStart;
+    tapStart = null;
+    if (!start || e.touches.length > 0 || Date.now() - start.at > 300) { lastTap = null; return false; }
+    const now = Date.now();
+    if (lastTap && now - lastTap.at < 320 && Math.hypot(start.x - lastTap.x, start.y - lastTap.y) < 40) {
+      lastTap = null;
+      lastDoubleTapAt = now;
+      return true;
+    }
+    lastTap = { x: start.x, y: start.y, at: now };
+    return false;
   }
   function onMouseDown(e: MouseEvent) {
     if (scale <= 1 || e.button !== 0) return;
@@ -64,10 +137,9 @@
   }
   function onMouseMove(e: MouseEvent) {
     if (!mouseDrag) return;
-    const limitX = (viewportWidth * (scale - 1)) / (2 * scale);
-    const limitY = (window.innerHeight * (scale - 1)) / (2 * scale);
-    translateX = Math.max(-limitX, Math.min(limitX, mouseDrag.tx + (e.clientX - mouseDrag.x) / scale));
-    translateY = Math.max(-limitY, Math.min(limitY, mouseDrag.ty + (e.clientY - mouseDrag.y) / scale));
+    const t = clampPan(mouseDrag.tx + (e.clientX - mouseDrag.x) / scale, mouseDrag.ty + (e.clientY - mouseDrag.y) / scale, scale);
+    translateX = t.x;
+    translateY = t.y;
   }
   function onMouseUp() {
     if (!mouseDrag) return;
@@ -104,10 +176,13 @@
     if (i === preloadCount) {
       // current slide uses scale / translateX / translateY / rotate and diffX/diffY
       // ensure px units are present
-      return `scale(${scale}) translateX(${-diffX + translateX}px) translateY(${-diffY + translateY}px) rotate(${rotate}deg)`;
+      // The offset is written in screen pixels before the scale (same result as
+      // scale() then translate()), so when a zoom animates, scale and offset move
+      // in step and the zoomed spot stays put instead of swinging in an arc
+      return `translate(${(-diffX + translateX) * scale}px, ${(-diffY + translateY) * scale}px) scale(${scale}) rotate(${rotate}deg)`;
     } else {
       // other slides: keep them at scale 1 and only offset horizontally
-      return `scale(1) translateX(${-diffX + offset}px)`;
+      return `translate(${-diffX + offset}px, 0px) scale(1) rotate(0deg)`;
     }
   });
 
@@ -349,6 +424,7 @@
 
   const onTouchStart = (e: TouchEvent) => {
     animating = false;
+    trackTapStart(e);
 
     // Enable pinch to zoom on current photo
     if (e.touches.length === 2)
@@ -363,6 +439,7 @@
   }
 
   const onTouchMove = (e: TouchEvent) => {
+    trackTapMove(e);
     // Disable video playing on touch move
     isVideoPlaying = false;
 
@@ -376,10 +453,12 @@
     // One finger, drag to pan
     else if (e.touches.length === 1 && scale > 1.05)
     {
-      translateX = Math.min(Math.max(e.touches[0].clientX - startX, -200), 200);
-      translateY = Math.min(Math.max(e.touches[0].clientY - startY, -200), 200);
-      translateX /= 2; // Slow down panning
-      translateY /= 2;
+      // Follow the finger from where the pan started (startX/Y include the last offset)
+      const dx = e.touches[0].clientX - (startX + lastTranslateX);
+      const dy = e.touches[0].clientY - (startY + lastTranslateY);
+      const t = clampPan(lastTranslateX + dx / scale, lastTranslateY + dy / scale, scale);
+      translateX = t.x;
+      translateY = t.y;
     }
     // One finger, swipe to change photo, down to close, up to show info
     else
@@ -430,11 +509,26 @@
     }
   }
 
-  const onTouchEnd = () => {
+  const onTouchEnd = (e: TouchEvent) => {
+    if (trackTapEnd(e)) {
+      const t = e.changedTouches[0];
+      hasSwitchedDetailsInfo = false;
+      diffX = 0; diffY = 0;
+      changingSlide = false; closingSlide = false;
+      nextOnTouchEnd = false; prevOnTouchEnd = false; closeOnTouchEnd = false;
+      toggleZoomAt(t.clientX, t.clientY);
+      return;
+    }
     hasSwitchedDetailsInfo = false;
     diffX = 0;
     diffY = 0;
     animating = true;
+    if (scale > 1 && !closingSlide) {
+      // After a pinch, ease the photo back inside the screen edges
+      const t = clampPan(translateX, translateY, scale);
+      translateX = t.x;
+      translateY = t.y;
+    }
     lastTranslateX = translateX;
     lastTranslateY = translateY;
     changingSlide = false;
@@ -558,7 +652,7 @@
 </script>
 
 <svelte:window on:mousemove={onMouseMove} on:mouseup={onMouseUp} />
-<div id="slider" on:touchstart={onTouchStart} on:touchmove={onTouchMove} on:touchend={onTouchEnd}
+<div id="slider" bind:this={sliderEl} on:touchstart={onTouchStart} on:touchmove={onTouchMove} on:touchend={onTouchEnd}
   on:dblclick={onDoubleClick} on:mousedown={onMouseDown} class:zoomed={scale > 1} class:dragging={!!mouseDrag} role="navigation">
   {#if scale <= 1 && !isVideoPlaying}
     <button class="arrow left glass fadeout" on:click={prev} aria-label="Previous"><span class="arrow-glyph"></span></button>
@@ -614,6 +708,7 @@
             class="slide 
               {i === preloadCount ? 'current' : i < preloadCount ? 'previous' : 'next'} 
               {animating ? 'animating' : ''}
+              {zooming && i === preloadCount ? 'zooming' : ''}
               "
             alt={photo.dateTaken}
             style="transform: {transforms[i]};"
@@ -639,7 +734,7 @@
     </div>
   {#if !isVideoPlaying}
     <div class="icon-row fadeout">
-      <div class="icon-pill glass">
+      <div class="icon-pill glass" class:zoomed-hidden={scale > 1.01} aria-hidden={scale > 1.01}>
         <button 
           class="icon-btn {currentPhoto?.isFavorite ? 'fav-on' : 'fav-off'}" 
           on:click={() => setCurrentAsFavorite()}
@@ -744,6 +839,10 @@
 
   .animating {
     transition: transform 0.2s cubic-bezier(0.22, 0.61, 0.36, 1);
+  }
+  /* Double-tap / double-click zoom: slower, ease in and out */
+  .slide.zooming {
+    transition: transform 320ms cubic-bezier(0.45, 0, 0.55, 1);
   }
 
   .arrow,
@@ -1021,6 +1120,16 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
+  }
+  /* Out of the way while the photo is zoomed in. On the pill, not the row: the
+     row's opacity belongs to the fade-out animation */
+  .icon-pill {
+    transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+  }
+  .icon-pill.zoomed-hidden {
+    opacity: 0;
+    transform: translateY(12px);
+    pointer-events: none;
   }
   .icon-row {
     position: fixed;
