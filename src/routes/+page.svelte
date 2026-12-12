@@ -13,6 +13,7 @@
     import TopChips from '$components/TopChips.svelte';
     import { getCookie, setCookie } from '$lib/client/cookies';
     import { LoopClipCache } from '$lib/client/loopCache';
+    import { warmPlaceholders } from '$lib/client/placeholder';
     import { fetchRange, fetchOnThisDay, bulk, downloadMany, shareMany, canShareFiles, type RangeResult } from '$lib/client/api';
 
     let virtualList: VirtualList;
@@ -57,6 +58,18 @@
     let isScrolling: boolean = false;
     let activePlayingVideoGuids: string[] = [];
     let scrollDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    // Scroll activity. While a finger is down or the list moved in the last
+    // SCROLL_IDLE_MS, heavy work (rebuilding every row, background downloads, moving
+    // the scroll position) waits: moving the scroll position stops an iOS fling.
+    const SCROLL_IDLE_MS = 160;
+    let lastScrollAt = 0;
+    let touchCount = 0;
+    let rowsDirty = false;          // ranges arrived while scrolling; rebuild when idle
+    let closeMenusOnScroll = false; // first scroll event of a gesture closes open menus
+    let scrollIdleTimer: ReturnType<typeof setTimeout> | null = null;
+    let savedScrollRow = -1;        // last row saved in the scroll-position cookie
+    let rowTops: Float64Array = new Float64Array(1); // top of each row, for quick lookups
     let showSquareThumbs: boolean = false; // false = original aspect ratio, true = square
     let filterAll: boolean = true;
     let filterVideos: boolean = false;
@@ -168,9 +181,12 @@
         addGridListeners();
         window.addEventListener("scroll", handleScrollCapture, true);
         window.addEventListener("scroll", () => {isFingerDown = true; handleCloseAllModals()});
-        window.addEventListener("touchstart", handleTouchStart);
-        window.addEventListener("touchend", handleTouchEnd);
-        window.addEventListener("touchcancel", handleTouchEnd);
+        window.addEventListener("touchstart", handleTouchStart, { passive: true });
+        window.addEventListener("touchend", handleTouchEnd, { passive: true });
+        window.addEventListener("touchcancel", handleTouchEnd, { passive: true });
+        window.addEventListener("touchstart", trackTouches, { passive: true });
+        window.addEventListener("touchend", trackTouches, { passive: true });
+        window.addEventListener("touchcancel", trackTouches, { passive: true });
         window.addEventListener("keyup", keyPressUp);
         window.addEventListener("mousedown", () => { focusedIndex = -1; });
         
@@ -601,18 +617,23 @@
     // To be run when photo contents, chunk size or sort order changed.
     // When `compensate` is true the scroll offset is adjusted for height changes
     // above the viewport, so loading a range does not shift the current view.
-    const rebuildRows = (compensate: boolean = false) => {
+    const rebuildRows = (compensate: boolean = false, freezeAbove: boolean = false) => {
         if (totalPhotos === 0) {
             chunkedPhotos = [];
             rowHeights = [80];
+            rowTops = new Float64Array(1);
             activePlayingVideoGuids = [];
             cancelScrollDebounce();
             return;
         }
         chunkedPhotos = chunkArray(photos, chunkSize);
-        calcRowHeights(showSquareThumbs, compensate);
+        calcRowHeights(showSquareThumbs, compensate, freezeAbove);
         activePlayingVideoGuids = [];
-        cancelScrollDebounce();
+        // The rows changed under a pending settle: run it again for the new rows
+        if (scrollDebounceTimer) {
+            cancelScrollDebounce();
+            scrollDebounceTimer = setTimeout(() => onScrollSettled(currentStartPhotoIndex, currentEndPhotoIndex), 100);
+        }
     }
 
     // Height of the grid. iOS 26 Home Screen apps with viewport-fit=cover can report a
@@ -669,7 +690,7 @@
     // Rows whose photos have not been downloaded yet are given an estimated height
     // (the average of the loaded rows), which is replaced with the real height as
     // soon as the range containing them arrives.
-    const calcRowHeights = (useSquareThumbs: boolean = false, compensate: boolean = false) => {
+    const calcRowHeights = (useSquareThumbs: boolean = false, compensate: boolean = false, freezeAbove: boolean = false) => {
         updateMaxChunkSize();
         const windowInnerWidth = window.innerWidth;
         const maxImgWidth = windowInnerWidth / chunkSize;
@@ -724,6 +745,14 @@
             }
         }
 
+        // While scrolling, rows above the screen keep their height so the scroll
+        // position does not have to move; the idle rebuild settles them
+        if (freezeAbove) {
+            for (let i = 1; i < currentStartPhotoIndex && i < newHeights.length; i++) {
+                if (oldHeights[i] !== undefined) newHeights[i] = oldHeights[i];
+            }
+        }
+
         // Keep the first visible row anchored when heights above the viewport changed
         // (skipped while a scroll target is pending, the scroll target handles it)
         if (compensate && scrollToIndex === undefined && currentStartPhotoIndex > 1) {
@@ -737,6 +766,9 @@
         }
 
         rowHeights = newHeights;
+        const tops = new Float64Array(newHeights.length + 1);
+        for (let i = 0; i < newHeights.length; i++) tops[i + 1] = tops[i] + newHeights[i];
+        rowTops = tops;
         if (totalPhotos > 0) virtualList?.recomputeSizes(0);
     }
 
@@ -790,6 +822,7 @@
 
     onDestroy(() => {
         cancelScrollDebounce();
+        if (scrollIdleTimer) clearTimeout(scrollIdleTimer);
         loopClips.destroy();
         removeGridListeners();
         if (typeof window !== 'undefined') {
@@ -836,7 +869,6 @@
         const { start, end } = e.detail;
         currentStartPhotoIndex = start;
         currentEndPhotoIndex = end;
-        console.log("start-end: "+start+"-"+end)
 
         isScrolling = true;
         if (!allVideosPaused) pauseAllVideos();
@@ -844,13 +876,9 @@
         cancelScrollDebounce();
         scrollDebounceTimer = setTimeout(() => onScrollSettled(start, end), 100);
 
-        const middlePhotoRow = updateDatePickerIndex(start + Math.floor((end - start) / 2));
-        const tempScrollIndex = getCookie('mphotos-scrollToIndex');
-        if (tempScrollIndex && +tempScrollIndex === middlePhotoRow) {
-            fetchVisibleRanges(start, end);
-            return;
-        }
-        setCookie('mphotos-scrollToIndex', middlePhotoRow.toString());
+        updateDatePickerIndex(start + Math.floor((end - start) / 2));
+        // The scroll position is saved in a cookie once scrolling stops (onScrollIdle)
+        scheduleScrollIdle();
 
         // Download the metadata ranges that are visible (or about to be visible)
         fetchVisibleRanges(start, end);
@@ -868,23 +896,29 @@
 
     // The row at the vertical middle of the screen. The rendered range from the
     // virtual list includes off-screen rows, so its middle is not the visual middle.
-    const rowAtViewportMiddle = (fallback: number): number => {
-        const el = document.querySelector('.virtual-list-wrapper') as HTMLElement | null;
-        if (!el || rowHeights.length === 0) return fallback;
-        const target = el.scrollTop + window.innerHeight / 2;
-        let y = 0;
-        for (let i = 0; i < rowHeights.length; i++) {
-            y += rowHeights[i];
-            if (y > target) return i;
+    const rowAtViewportMiddle = (fallback: number, scrollTop?: number): number => {
+        const n = rowTops.length - 1;
+        if (n <= 0) return fallback;
+        if (scrollTop === undefined) {
+            const el = listScroller();
+            if (!el) return fallback;
+            scrollTop = el.scrollTop;
         }
-        return rowHeights.length - 1;
+        const target = scrollTop + windowHeight / 2;
+        // Last row whose top is at or above the target
+        let lo = 0, hi = n - 1;
+        while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1;
+            if (rowTops[mid] <= target) lo = mid; else hi = mid - 1;
+        }
+        return lo;
     };
 
     // Point the date picker at the middle row. Row 0 is the empty spacer row at the
     // top, photos start at row 1. Uses the row's last photo: after jumping to a
     // month, its first photo can share a row with the end of the previous month.
-    const updateDatePickerIndex = (fallbackRow: number): number => {
-        const middleRow = rowAtViewportMiddle(fallbackRow);
+    const updateDatePickerIndex = (fallbackRow: number, scrollTop?: number): number => {
+        const middleRow = rowAtViewportMiddle(fallbackRow, scrollTop);
         datepickerIndex = Math.max(0, Math.min(totalPhotos - 1, Math.max(0, middleRow - 1) * chunkSize + chunkSize - 1));
         return middleRow;
     };
@@ -896,14 +930,70 @@
         const target = e.target as HTMLElement | null;
         if (target && target.classList && target.classList.contains('virtual-list-wrapper')) {
             currentScrollOffset = target.scrollTop;
-            updateDatePickerIndex(currentStartPhotoIndex);
+            updateDatePickerIndex(currentStartPhotoIndex, currentScrollOffset);
+            noteScroll();
         }
+    };
+
+    // A scroll event of the grid: the first one of a gesture closes open menus
+    const noteScroll = () => {
+        const now = performance.now();
+        if (now - lastScrollAt > SCROLL_IDLE_MS) closeMenusOnScroll = true;
+        lastScrollAt = now;
+        scheduleScrollIdle();
+    };
+
+    const userScrolling = () => touchCount > 0 || performance.now() - lastScrollAt < SCROLL_IDLE_MS;
+
+    const scheduleScrollIdle = () => {
+        if (!scrollIdleTimer) scrollIdleTimer = setTimeout(onScrollIdle, SCROLL_IDLE_MS);
+    };
+
+    // Scrolling has stopped and no finger is down: catch up on deferred work
+    const onScrollIdle = () => {
+        scrollIdleTimer = null;
+        if (userScrolling()) { scheduleScrollIdle(); return; }
+        if (rowsDirty) {
+            rowsDirty = false;
+            rebuildRows(true);
+        }
+        const middleRow = rowAtViewportMiddle(currentStartPhotoIndex);
+        if (middleRow !== savedScrollRow) {
+            savedScrollRow = middleRow;
+            setCookie('mphotos-scrollToIndex', middleRow.toString());
+        }
+        warmPlaceholdersNear();
+    };
+
+    // Decode the colour placeholders around the current position in the background,
+    // so tiles that scroll into view have them ready
+    const PLACEHOLDER_WARM_SPAN = 1000;
+    const warmPlaceholdersNear = () => {
+        if (totalPhotos === 0) return;
+        const from = Math.max(0, datepickerIndex - PLACEHOLDER_WARM_SPAN);
+        const to = Math.min(totalPhotos - 1, datepickerIndex + PLACEHOLDER_WARM_SPAN);
+        const hashes: string[] = [];
+        // Nearest first
+        for (let d = 0; d <= PLACEHOLDER_WARM_SPAN; d++) {
+            const a = photos[datepickerIndex + d], b = d > 0 ? photos[datepickerIndex - d] : undefined;
+            if (datepickerIndex + d <= to && a?.thumbhash) hashes.push(a.thumbhash);
+            if (datepickerIndex - d >= from && b?.thumbhash) hashes.push(b.thumbhash);
+        }
+        warmPlaceholders(hashes);
+    };
+
+    const trackTouches = (e: TouchEvent) => {
+        touchCount = e.touches.length;
+        if (touchCount === 0) scheduleScrollIdle();
     };
 
     // Tracks the actual scroll position, used as base for scroll compensation
     const handleAfterScroll = (e: CustomEvent<{ offset: number }>) => {
         currentScrollOffset = e.detail.offset;
-        handleCloseAllModals();
+        if (closeMenusOnScroll) {
+            closeMenusOnScroll = false;
+            handleCloseAllModals();
+        }
     };
     
     // Format seconds as mm:ss
@@ -972,7 +1062,6 @@
             photos[start + i] = data.photos[i];
         }
         loadedRanges.add(data.rangeIndex);
-        dateIndex = data.dateIndex;
     };
 
     // Apply a range that was fetched while scrolling. If the library size changed
@@ -983,7 +1072,20 @@
             return;
         }
         applyRangeData(data);
-        rebuildRows(true);
+        if (!userScrolling()) {
+            rebuildRows(true);
+            if (Math.abs(data.rangeIndex * rangeSize - datepickerIndex) <= PLACEHOLDER_WARM_SPAN + rangeSize) warmPlaceholdersNear();
+            return;
+        }
+        // Scrolling: redraw now only if this range is on screen, keeping rows above
+        // the screen as they are; everything else waits for the idle rebuild
+        const first = data.rangeIndex * rangeSize;
+        const last = first + data.photos.length - 1;
+        const firstVisible = Math.max(0, (currentStartPhotoIndex - 1) * chunkSize);
+        const lastVisible = currentEndPhotoIndex * chunkSize + chunkSize - 1;
+        if (last >= firstVisible && first <= lastVisible) rebuildRows(false, true);
+        rowsDirty = true;
+        scheduleScrollIdle();
     };
 
     // Make sure the given range is downloaded; fetches it if needed
@@ -1029,10 +1131,12 @@
         const nextRange = (): number => {
             const rangeCount = Math.ceil(totalPhotos / rangeSize);
             const here = Math.floor(Math.max(0, (currentStartPhotoIndex - 1) * chunkSize) / rangeSize);
-            for (let d = 0; d < rangeCount; d++) {
-                for (const r of [here + d, here - d]) {
-                    if (r >= 0 && r < rangeCount && !loadedRanges.has(r) && !pendingRanges.has(r)) return r;
-                }
+            // Below the current position first (the usual scroll direction), then above
+            for (let r = Math.max(0, here); r < rangeCount; r++) {
+                if (!loadedRanges.has(r) && !pendingRanges.has(r)) return r;
+            }
+            for (let r = Math.min(here, rangeCount) - 1; r >= 0; r--) {
+                if (!loadedRanges.has(r) && !pendingRanges.has(r)) return r;
             }
             return -1;
         };
@@ -1040,6 +1144,8 @@
             // Let the visible ranges and thumbnails go first
             await new Promise(r => setTimeout(r, 1500));
             while (version === dataVersion) {
+                // Parsing and storing a range costs main-thread time: not during a scroll
+                if (userScrolling()) { await new Promise(res => setTimeout(res, 200)); continue; }
                 const r = nextRange();
                 if (r < 0) return;
                 await ensureRange(r);

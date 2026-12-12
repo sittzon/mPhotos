@@ -2,7 +2,7 @@
     import { createEventDispatcher, onMount, onDestroy } from 'svelte';
     import type { PhotoModel } from '$api';
     import { unfold } from '$lib/transitions';
-    import { placeholderUrl } from '$lib/client/placeholder';
+    import { placeholderUrl, placeholderColor, placeholderVersion } from '$lib/client/placeholder';
 
     /** Photos from this day in earlier years (empty hides the chip) */
     export let onThisDay: PhotoModel[] = [];
@@ -86,8 +86,9 @@
                     <div class="group-title">{yearsAgo(group.year)} <span class="muted">{group.year}</span></div>
                     <div class="strip">
                         {#each group.items as { photo, index } (photo.guid)}
-                            {@const ph = placeholderUrl(photo.thumbhash)}
-                            <button class="thumb" style={ph ? `background-image: url(${ph})` : ''}
+                            {@const ph = placeholderUrl(photo.thumbhash, $placeholderVersion)}
+                            {@const bg = placeholderColor(photo.thumbhash)}
+                            <button class="thumb" style="{bg ? `background-color: ${bg};` : ''}{ph ? `background-image: url(${ph});` : ''}"
                                 on:click={() => { open = false; dispatch('open', { photos: onThisDay, index }); }}
                                 aria-label={photo.dateTaken}>
                                 <img src="/api/photos/{photo.type === 'live-photo-video' ? photo.referenceGuid : photo.guid}/thumb?s=s" alt="" loading="lazy">

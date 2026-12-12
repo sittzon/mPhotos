@@ -1,4 +1,52 @@
-@import url('open-iconic/font/css/open-iconic-bootstrap.min.css');
+/* Base reset: the parts of Bootstrap's reboot the app relies on (Bootstrap itself
+   is no longer loaded: no component used its classes, and it blocked first paint). */
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 400;
+    line-height: 1.5;
+    color: #212529;
+    -webkit-tap-highlight-color: transparent;
+}
+h1, h2, h3, h4, h5, h6 { margin-top: 0; margin-bottom: .5rem; font-weight: 500; line-height: 1.2; }
+h1 { font-size: calc(1.375rem + 1.5vw); }
+h2 { font-size: calc(1.325rem + .9vw); }
+h3 { font-size: calc(1.3rem + .6vw); }
+h4 { font-size: calc(1.275rem + .3vw); }
+h5 { font-size: 1.25rem; }
+h6 { font-size: 1rem; }
+@media (min-width: 1200px) {
+    h1 { font-size: 2.5rem; } h2 { font-size: 2rem; } h3 { font-size: 1.75rem; } h4 { font-size: 1.5rem; }
+}
+p { margin-top: 0; margin-bottom: 1rem; }
+ol, ul { padding-left: 2rem; margin-top: 0; margin-bottom: 1rem; }
+ol ol, ul ul, ol ul, ul ol { margin-bottom: 0; }
+dl { margin-top: 0; margin-bottom: 1rem; }
+b, strong { font-weight: bolder; }
+small { font-size: .875em; }
+a { text-decoration: underline; }
+a:not([href]):not([class]), a:not([href]):not([class]):hover { color: inherit; text-decoration: none; }
+img, svg { vertical-align: middle; }
+table { caption-side: bottom; border-collapse: collapse; }
+th { text-align: inherit; }
+label { display: inline-block; }
+hr { margin: 1rem 0; color: inherit; background-color: currentColor; border: 0; opacity: .25; }
+hr:not([size]) { height: 1px; }
+button { border-radius: 0; }
+button:focus:not(:focus-visible) { outline: 0; }
+input, button, select, optgroup, textarea { margin: 0; font-family: inherit; font-size: inherit; line-height: inherit; }
+button, select { text-transform: none; }
+select { word-wrap: normal; }
+[role="button"] { cursor: pointer; }
+button, [type="button"], [type="reset"], [type="submit"] { -webkit-appearance: button; }
+button:not(:disabled), [type="button"]:not(:disabled), [type="reset"]:not(:disabled), [type="submit"]:not(:disabled) { cursor: pointer; }
+::-moz-focus-inner { padding: 0; border-style: none; }
+textarea { resize: vertical; }
+fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
+summary { display: list-item; cursor: pointer; }
+[hidden] { display: none !important; }
 
 /* Safe-area inset: let fixed top UI clear the notch/status bar. It resolves to 0px in a
    normal browser tab, so max()/calc() fall back to the original spacing there. */

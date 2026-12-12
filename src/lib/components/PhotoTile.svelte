@@ -1,7 +1,7 @@
 <script lang="ts">
     import { createEventDispatcher } from 'svelte';
     import type { PhotoModel } from '$api';
-    import { placeholderUrl } from '$lib/client/placeholder';
+    import { placeholderUrl, placeholderColor, placeholderVersion } from '$lib/client/placeholder';
 
     export let photo: PhotoModel;
     export let rowHeight: number;
@@ -19,7 +19,10 @@
 
     $: thumbGuid = photo.type === 'live-photo-video' ? photo.referenceGuid : photo.guid;
     $: src = `/api/photos/${thumbGuid}/thumb${size ? `?s=${size}` : ''}`;
-    $: placeholder = placeholderUrl(photo.thumbhash);
+    // Blurred placeholder from a worker (re-read when one arrives); the average
+    // colour shows in the meantime
+    $: placeholder = placeholderUrl(photo.thumbhash, $placeholderVersion);
+    $: placeholderBg = placeholderColor(photo.thumbhash);
     // Size of the box the thumbnail will fill, so the placeholder has the right shape
     // before the image arrives.
     $: aspect = photo.width && photo.height ? photo.width / photo.height : 1;
@@ -80,12 +83,12 @@
     on:contextmenu={(e) => { if (selecting || longPressed) e.preventDefault(); }}
     on:touchstart|passive={onTouchStart} on:touchmove|passive={onTouchMove} on:touchend={cancelPress} on:touchcancel={cancelPress}>
     <div class="frame" class:square style="width: {boxWidth}px; height: {boxHeight}px;
-        {placeholder ? `background-image: url(${placeholder});` : ''}">
+        {placeholderBg ? `background-color: ${placeholderBg};` : ''}{placeholder ? `background-image: url(${placeholder});` : ''}">
         {#if loopUrl}
             <video muted autoplay={autoplay} loop playsinline preload="none"
                 poster={src} src={loopUrl}></video>
         {:else}
-            <img {src} alt="" class:loaded on:load={() => loaded = true} on:error={() => loaded = true} draggable="false">
+            <img {src} alt="" decoding="async" class:loaded on:load={() => loaded = true} on:error={() => loaded = true} draggable="false">
         {/if}
         {#if (photo.type === 'video' || photo.type === 'short-video') && photo.lengthSeconds}
             <span class="badge duration">{formatDuration(photo.lengthSeconds)}</span>
@@ -134,6 +137,8 @@
 
     .badge {
         position: absolute;
+        line-height: 1;
+        white-space: nowrap;
         z-index: 3;
         pointer-events: none;
     }
