@@ -2,6 +2,7 @@
     import { createEventDispatcher } from 'svelte';
     import type { PhotoModel } from '$api';
     import { placeholderUrl, placeholderColor, placeholderVersion } from '$lib/client/placeholder';
+    import { thumbUrl, sameOriginThumb } from '$lib/client/thumbs';
 
     export let photo: PhotoModel;
     export let rowHeight: number;
@@ -18,7 +19,15 @@
     const dispatch = createEventDispatcher<{ open: void; toggle: { shift: boolean }; longpress: void }>();
 
     $: thumbGuid = photo.type === 'live-photo-video' ? photo.referenceGuid : photo.guid;
-    $: src = `/api/photos/${thumbGuid}/thumb${size ? `?s=${size}` : ''}`;
+    // Thumbnails may come from an extra port (see thumbs.ts); one that fails is
+    // tried once more from the page's own address
+    let failedSrc = '';
+    $: baseSrc = thumbUrl(thumbGuid ?? undefined, size);
+    $: src = failedSrc === baseSrc ? sameOriginThumb(baseSrc) : baseSrc;
+    function onImgError() {
+        if (src !== sameOriginThumb(src)) failedSrc = baseSrc;
+        else loaded = true;
+    }
     // Blurred placeholder from a worker (re-read when one arrives); the average
     // colour shows in the meantime
     $: placeholder = placeholderUrl(photo.thumbhash, $placeholderVersion);
@@ -88,7 +97,7 @@
             <video muted autoplay={autoplay} loop playsinline preload="none"
                 poster={src} src={loopUrl}></video>
         {:else}
-            <img {src} alt="" decoding="async" class:loaded on:load={() => loaded = true} on:error={() => loaded = true} draggable="false">
+            <img {src} alt="" decoding="async" class:loaded on:load={() => loaded = true} on:error={onImgError} draggable="false">
         {/if}
         {#if (photo.type === 'video' || photo.type === 'short-video') && photo.lengthSeconds}
             <span class="badge duration">{formatDuration(photo.lengthSeconds)}</span>

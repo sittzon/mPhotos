@@ -12,6 +12,17 @@ Map your originals and thumbnails directories in docker-compose.yml under **volu
 
 The first start builds the image and indexes your library, so give it a few minutes. When it is done, open **http://localhost:5174** in your browser.
 
+**Tip: faster thumbnails over plain HTTP.** Browsers download at most 6 files at a time per address and port over HTTP/1.1, so a screen of 60 thumbnails takes about 10 round trips. That is barely noticeable on a LAN but adds up over a VPN or slower connection. docker-compose.yml therefore also publishes the container on two extra ports and lists them in *PUBLIC_THUMB_PORTS*; the grid spreads its thumbnails over all three (18 at a time):
+```yaml
+    ports:
+      - 5174:3000
+      - 5274:3000
+      - 5374:3000
+    environment:
+      PUBLIC_THUMB_PORTS: "5274,5374"
+```
+Each thumbnail always comes from the same port, so browser caching still works. Ports are only used after they have answered, and a thumbnail that fails falls back to the main port, so a firewall that only lets the main port through just means no speed-up. Leave out the extra ports and *PUBLIC_THUMB_PORTS* to turn it off. When running several libraries, give each container its own set of ports. Behind HTTPS (HTTP/2) the limit does not apply and the extra ports are not needed.
+
 ### Local
 Specify your originals directory and where you would like your thumbnails to be created in a new **.env** file. For example:
 ```

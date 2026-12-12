@@ -7,6 +7,12 @@ services:
       dockerfile: ./Dockerfile
     ports:
       - 5174:3000
+      # Extra ports for grid thumbnails: browsers fetch at most 6 files at a time per
+      # address and port over plain HTTP, so thumbnails are spread over these too
+      - 5274:3000
+      - 5374:3000
+    environment:
+      PUBLIC_THUMB_PORTS: "5274,5374"
     env_file:
       - path: .env.docker
         required: false
