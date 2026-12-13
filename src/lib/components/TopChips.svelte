@@ -9,6 +9,8 @@
     /** Active extra filters, each shown as a removable chip */
     export let areaActive: boolean = false;
     export let camera: string | null = null;
+    /** Name of the album being shown, with its actions in a menu */
+    export let albumName: string | null = null;
     export let closeFromParent: boolean = false;
 
     const dispatch = createEventDispatcher<{
@@ -16,11 +18,21 @@
         clearArea: void;
         clearCamera: void;
         editArea: void;
+        leaveAlbum: void;
+        downloadAlbum: void;
+        renameAlbum: void;
+        deleteAlbum: void;
     }>();
 
     let open = false;
+    let albumMenu = false;
     let root: HTMLElement;
-    $: if (closeFromParent) open = false;
+    $: if (closeFromParent) { open = false; albumMenu = false; }
+    $: if (!albumName) albumMenu = false;
+    const albumAction = (action: 'downloadAlbum' | 'renameAlbum' | 'deleteAlbum') => {
+        albumMenu = false;
+        dispatch(action);
+    };
 
     // Group by year, newest first: "1 year ago", "2 years ago", ...
     $: thisYear = new Date().getFullYear();
@@ -38,9 +50,9 @@
     };
 
     const onDocClick = (e: MouseEvent) => {
-        if (open && root && !root.contains(e.target as Node)) open = false;
+        if ((open || albumMenu) && root && !root.contains(e.target as Node)) { open = false; albumMenu = false; }
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') open = false; };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { open = false; albumMenu = false; } };
     onMount(() => {
         document.addEventListener('click', onDocClick, true);
         window.addEventListener('keydown', onKey);
@@ -52,9 +64,20 @@
     });
 </script>
 
-{#if onThisDay.length > 0 || areaActive || camera}
+{#if onThisDay.length > 0 || areaActive || camera || albumName}
 <div class="chips" bind:this={root}>
     <div class="chip-row">
+        {#if albumName}
+            <span class="chip glass removable" class:open={albumMenu}>
+                <button class="chip-main album-name" aria-expanded={albumMenu} aria-haspopup="menu"
+                    on:click={() => { albumMenu = !albumMenu; open = false; }} title="Album actions">
+                    <span class="chip-icon glass-icon" style="--icon: url('/album.svg')"></span>
+                    <span class="album-label">{albumName}</span>
+                    <span class="caret" aria-hidden="true"></span>
+                </button>
+                <button class="chip-clear" on:click={() => dispatch('leaveAlbum')} aria-label="Close album"></button>
+            </span>
+        {/if}
         {#if onThisDay.length > 0}
             <button class="chip glass" class:open aria-expanded={open} on:click={() => open = !open}>
                 <span class="chip-icon glass-icon" style="--icon: url('/calendar.svg')"></span>
@@ -78,6 +101,20 @@
             </span>
         {/if}
     </div>
+
+    {#if albumMenu}
+        <div class="menu glass" role="menu" in:unfold out:unfold={{ out: true, duration: 200 }}>
+            <button role="menuitem" on:click={() => albumAction('downloadAlbum')}>
+                <span class="chip-icon glass-icon" style="--icon: url('/download.svg')"></span>Download album
+            </button>
+            <button role="menuitem" on:click={() => albumAction('renameAlbum')}>
+                <span class="chip-icon glass-icon" style="--icon: url('/album.svg')"></span>Rename album
+            </button>
+            <button role="menuitem" class="danger" on:click={() => albumAction('deleteAlbum')}>
+                <span class="chip-icon glass-icon" style="--icon: url('/deleted.svg')"></span>Delete album
+            </button>
+        </div>
+    {/if}
 
     {#if open}
         <div class="panel glass" in:unfold out:unfold={{ out: true, duration: 220 }}>
@@ -176,6 +213,45 @@
         background: var(--icon) no-repeat center / contain;
     }
     .muted { color: var(--glass-muted); font-variant-numeric: tabular-nums; }
+    .album-label {
+        max-width: min(46vw, 260px);
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .caret {
+        width: 6px;
+        height: 6px;
+        margin: 0 2px 2px 2px;
+        border: solid var(--glass-muted);
+        border-width: 0 1.5px 1.5px 0;
+        transform: rotate(45deg);
+        transition: transform 160ms var(--ease-out);
+    }
+    .chip.open .caret { transform: translateY(2px) rotate(-135deg); }
+    .menu {
+        display: flex;
+        flex-direction: column;
+        min-width: 200px;
+        padding: 6px;
+        border-radius: 14px;
+    }
+    .menu button {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        height: 40px;
+        padding: 0 12px;
+        border: none;
+        border-radius: 9px;
+        background: none;
+        color: inherit;
+        font: inherit;
+        font-size: 14px;
+        text-align: left;
+    }
+    .menu button:hover { background: var(--glass-hover); }
+    .menu .chip-icon { width: 17px; height: 17px; }
+    .menu .danger { color: #ff6b6b; }
 
     .panel {
         width: min(440px, calc(100vw - 24px));

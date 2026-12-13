@@ -89,3 +89,14 @@ export interface PlaceCluster {
     count: number;
     guid: string;
 }
+
+/** A virtual album: a named set of photos (the originals are not touched). */
+export interface AlbumModel {
+    id: number;
+    name: string;
+    created: string;
+    /** Photos in the album, not counting trashed ones */
+    count: number;
+    /** Photo shown on the album card (newest in the album), null when empty */
+    coverGuid: string | null;
+}

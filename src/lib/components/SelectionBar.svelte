@@ -7,8 +7,10 @@
     export let inTrash: boolean = false;
     export let canShare: boolean = false;
     export let busy: boolean = false;
+    /** In an album: offer removing from it (instead of adding to an album) */
+    export let inAlbum: boolean = false;
 
-    const dispatch = createEventDispatcher<{ favorite: void; trash: void; download: void; share: void; cancel: void }>();
+    const dispatch = createEventDispatcher<{ favorite: void; trash: void; download: void; share: void; cancel: void; addToAlbum: void; removeFromAlbum: void }>();
     const fmt = new Intl.NumberFormat('sv-SE');
 </script>
 
@@ -24,6 +26,17 @@
         <span class="icon glass-icon" style="--icon: url('{allFavorites ? '/favorite-checked.svg' : '/favorite.svg'}')"
             class:keep-color={allFavorites}></span>
     </button>
+    {#if inAlbum}
+        <button class="icon-btn" disabled={count === 0 || busy} on:click={() => dispatch('removeFromAlbum')}
+            aria-label="Remove from album" title="Remove from album">
+            <span class="icon glass-icon" style="--icon: url('/album-remove.svg')"></span>
+        </button>
+    {:else if !inTrash}
+        <button class="icon-btn" disabled={count === 0 || busy} on:click={() => dispatch('addToAlbum')}
+            aria-label="Add to album" title="Add to album">
+            <span class="icon glass-icon" style="--icon: url('/album-add.svg')"></span>
+        </button>
+    {/if}
     <button class="icon-btn" disabled={count === 0 || busy} on:click={() => dispatch('download')} aria-label="Download" title="Download">
         <span class="icon glass-icon" style="--icon: url('/download.svg')"></span>
     </button>
@@ -59,6 +72,14 @@
         font-variant-numeric: tabular-nums;
         padding: 0 10px 0 4px;
         min-width: 116px; /* fixed so the buttons do not move as the count changes */
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    /* Phones: room for the album button */
+    @media (max-width: 420px) {
+        .selection-bar { max-width: calc(100vw - 12px); }
+        .count { min-width: 0; flex: 1 1 auto; font-size: 14px; padding-right: 6px; }
+        .icon-btn { width: 42px; }
     }
 
     .divider {

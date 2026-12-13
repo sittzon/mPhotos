@@ -1,5 +1,5 @@
 <script context="module" lang="ts">
-    export type View = 'library' | 'favorites' | 'places' | 'trash';
+    export type View = 'library' | 'favorites' | 'albums' | 'places' | 'trash';
 </script>
 
 <script lang="ts">
@@ -11,6 +11,7 @@
     const views: { id: View; label: string; icon: string }[] = [
         { id: 'library', label: 'Library', icon: '/library.svg' },
         { id: 'favorites', label: 'Favorites', icon: '/favorite.svg' },
+        { id: 'albums', label: 'Albums', icon: '/album.svg' },
         { id: 'places', label: 'Places', icon: '/map.svg' },
         { id: 'trash', label: 'Trash', icon: '/deleted.svg' }
     ];

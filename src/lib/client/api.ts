@@ -1,4 +1,4 @@
-import { decodePhotos, type MetadataRangeResponse, type PhotoInfo, type PhotoModel, type PlaceCluster } from '$api';
+import { decodePhotos, type AlbumModel, type MetadataRangeResponse, type PhotoInfo, type PhotoModel, type PlaceCluster } from '$api';
 
 export interface RangeResult {
     total: number;
@@ -137,4 +137,46 @@ export async function shareMany(photos: PhotoModel[]): Promise<void> {
     } catch (e) {
         if ((e as Error).name !== 'AbortError') throw e;
     }
+}
+
+// --- Albums ----------------------------------------------------------------------
+
+async function jsonOrThrow<T>(response: Response, what: string): Promise<T> {
+    if (!response.ok) throw new Error((await response.text().catch(() => '')) || `Could not ${what}`);
+    return response.json();
+}
+
+const postJson = (url: string, body: unknown, method = 'POST') =>
+    fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+export async function fetchAlbums(): Promise<AlbumModel[]> {
+    return jsonOrThrow(await fetch('/api/albums'), 'load albums');
+}
+
+export async function createAlbum(name: string, guids: string[] = []): Promise<AlbumModel> {
+    return jsonOrThrow(await postJson('/api/albums', { name, guids }), 'create the album');
+}
+
+export async function renameAlbum(id: number, name: string): Promise<AlbumModel> {
+    return jsonOrThrow(await postJson(`/api/albums/${id}`, { name }, 'PATCH'), 'rename the album');
+}
+
+export async function deleteAlbum(id: number): Promise<void> {
+    const response = await fetch(`/api/albums/${id}`, { method: 'DELETE' });
+    if (!response.ok) throw new Error('Could not delete the album');
+}
+
+export async function updateAlbumPhotos(id: number, add: string[], remove: string[] = []): Promise<void> {
+    await jsonOrThrow(await postJson(`/api/albums/${id}/photos`, { add, remove }), 'update the album');
+}
+
+// The whole album as one zip, named after the album
+export async function downloadAlbum(id: number): Promise<void> {
+    const { url } = await jsonOrThrow<{ url: string }>(await postJson('/api/download', { album: id }), 'start the download');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
 }

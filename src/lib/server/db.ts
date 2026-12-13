@@ -35,7 +35,7 @@ let db: DatabaseSync | null = null;
 const savedRows = new Map<string, string>();
 
 // Bumped whenever favorites/trash or extras change, so derived caches can be invalidated.
-export const versions = { favTrash: 0, extras: 0 };
+export const versions = { favTrash: 0, extras: 0, albums: 0 };
 
 const readJsonArray = (filename: string): unknown[] | null => {
     try {
@@ -80,6 +80,17 @@ export function getDb(): DatabaseSync {
             exifDone INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS albums (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS album_photos (
+            albumId INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+            guid TEXT NOT NULL,
+            added TEXT NOT NULL,
+            PRIMARY KEY (albumId, guid)
+        );
     `);
     migrateFromJson(db);
     return db;
@@ -212,6 +223,116 @@ export function toggleMembership(table: 'favorites' | 'trash', guid: string): bo
     const member = !getGuidSet(table).has(guid);
     setMembership(table, [guid], member);
     return member;
+}
+
+// --- Albums --------------------------------------------------------------------
+// Virtual albums: names plus sets of photo guids. Kept in memory once read.
+
+export interface AlbumRow { id: number; name: string; created: string }
+
+/** A usable album name (trimmed, single spaces, at most 100 characters), or null */
+export const cleanAlbumName = (name: unknown): string | null => {
+    if (typeof name !== 'string') return null;
+    const trimmed = name.trim().replace(/\s+/g, ' ').slice(0, 100);
+    return trimmed.length > 0 ? trimmed : null;
+};
+
+let albumCache: { albums: Map<number, AlbumRow>; members: Map<number, Set<string>> } | null = null;
+
+function albumState() {
+    if (albumCache) return albumCache;
+    const database = getDb();
+    const albums = new Map<number, AlbumRow>();
+    for (const row of database.prepare('SELECT id, name, created FROM albums').all() as unknown as AlbumRow[]) {
+        albums.set(row.id, { id: row.id, name: row.name, created: row.created });
+    }
+    const members = new Map<number, Set<string>>();
+    for (const id of albums.keys()) members.set(id, new Set());
+    for (const row of database.prepare('SELECT albumId, guid FROM album_photos').all() as { albumId: number; guid: string }[]) {
+        members.get(row.albumId)?.add(row.guid);
+    }
+    albumCache = { albums, members };
+    return albumCache;
+}
+
+function inTransaction(fn: () => void) {
+    const database = getDb();
+    database.exec('BEGIN');
+    try {
+        fn();
+        database.exec('COMMIT');
+    } catch (e) {
+        database.exec('ROLLBACK');
+        throw e;
+    }
+}
+
+export function listAlbumRows(): AlbumRow[] {
+    return [...albumState().albums.values()];
+}
+
+export function getAlbumRow(id: number): AlbumRow | undefined {
+    return albumState().albums.get(id);
+}
+
+export function getAlbumGuids(id: number): Set<string> | undefined {
+    return albumState().members.get(id);
+}
+
+export function createAlbum(name: string, guids: string[] = []): AlbumRow {
+    const state = albumState();
+    const created = new Date().toISOString();
+    let id = 0;
+    inTransaction(() => {
+        const result = getDb().prepare('INSERT INTO albums (name, created) VALUES (?, ?)').run(name, created);
+        id = Number(result.lastInsertRowid);
+        const insert = getDb().prepare('INSERT OR IGNORE INTO album_photos (albumId, guid, added) VALUES (?, ?, ?)');
+        for (const guid of guids) insert.run(id, guid, created);
+    });
+    const row = { id, name, created };
+    state.albums.set(id, row);
+    state.members.set(id, new Set(guids));
+    versions.albums++;
+    return row;
+}
+
+export function renameAlbum(id: number, name: string): boolean {
+    const row = albumState().albums.get(id);
+    if (!row) return false;
+    getDb().prepare('UPDATE albums SET name = ? WHERE id = ?').run(name, id);
+    row.name = name;
+    versions.albums++;
+    return true;
+}
+
+export function deleteAlbum(id: number): boolean {
+    const state = albumState();
+    if (!state.albums.has(id)) return false;
+    inTransaction(() => {
+        getDb().prepare('DELETE FROM album_photos WHERE albumId = ?').run(id);
+        getDb().prepare('DELETE FROM albums WHERE id = ?').run(id);
+    });
+    state.albums.delete(id);
+    state.members.delete(id);
+    versions.albums++;
+    return true;
+}
+
+/** Add and/or remove photos. Returns false when the album does not exist. */
+export function updateAlbumPhotos(id: number, add: string[], remove: string[]): boolean {
+    const set = albumState().members.get(id);
+    if (!set) return false;
+    const now = new Date().toISOString();
+    inTransaction(() => {
+        const insert = getDb().prepare('INSERT OR IGNORE INTO album_photos (albumId, guid, added) VALUES (?, ?, ?)');
+        const del = getDb().prepare('DELETE FROM album_photos WHERE albumId = ? AND guid = ?');
+        for (const guid of add) insert.run(id, guid, now);
+        for (const guid of remove) del.run(id, guid);
+    });
+    for (const guid of add) set.add(guid);
+    for (const guid of remove) set.delete(guid);
+    versions.albums++;
+    return true;
 }
 
 // --- Extras --------------------------------------------------------------------

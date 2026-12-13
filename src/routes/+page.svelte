@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount, onDestroy, tick } from "svelte";
+    import { fade } from "svelte/transition";
     import type { DateIndexEntry, PhotoModel } from "$api";
 	import VirtualList from 'svelte-tiny-virtual-list';
 	import type { ItemsUpdatedEvent } from 'svelte-tiny-virtual-list';
@@ -11,10 +12,13 @@
     import type { View } from '$components/BottomBar.svelte';
     import SelectionBar from '$components/SelectionBar.svelte';
     import TopChips from '$components/TopChips.svelte';
+    import AlbumsSheet from '$components/AlbumsSheet.svelte';
+    import type { AlbumModel } from '$api';
     import { getCookie, setCookie } from '$lib/client/cookies';
     import { LoopClipCache } from '$lib/client/loopCache';
     import { warmPlaceholders } from '$lib/client/placeholder';
-    import { fetchRange, fetchOnThisDay, bulk, downloadMany, shareMany, canShareFiles, type RangeResult } from '$lib/client/api';
+    import { fetchRange, fetchOnThisDay, bulk, downloadMany, shareMany, canShareFiles, type RangeResult,
+        fetchAlbums, createAlbum, renameAlbum, deleteAlbum, updateAlbumPhotos, downloadAlbum } from '$lib/client/api';
 
     let virtualList: VirtualList;
     
@@ -104,6 +108,15 @@
     let selected: Set<string> = new Set();
     let lastToggledIndex: number = -1;
     let selectionBusy: boolean = false;
+
+    // Albums: the sheet lists them (browse: open one; pick: add the selection to one)
+    let albumsOpen = false;
+    let albumsMode: 'browse' | 'pick' = 'browse';
+    let albums: AlbumModel[] | null = null;
+    let currentAlbum: AlbumModel | null = null;   // shown in the grid when currentView is 'album'
+    let albumBusy = false;
+    let toast = '';
+    let toastTimer: ReturnType<typeof setTimeout> | null = null;
     let shareSupported: boolean = false;
     $: selectedPhotos = photos.filter((p): p is PhotoModel => !!p && selected.has(p.guid));
     $: allSelectedFavorites = selectedPhotos.length > 0 && selectedPhotos.every(p => p.isFavorite);
@@ -123,7 +136,7 @@
         cellWidth = window.innerWidth / chunkSize;
     };
 
-    let currentView: Exclude<View, 'places'> = 'library';
+    let currentView: 'library' | 'favorites' | 'trash' | 'album' = 'library';
     // False until the first metadata response; the empty-state message waits for it
     let initialLoaded: boolean = false;
 
@@ -356,17 +369,145 @@
         return levels.sort((a, b) => a - b);
     };
 
+    // Row at a position in the list's content (binary search over row tops)
+    const rowAtContentY = (contentY: number): number => {
+        const n = rowTops.length - 1;
+        if (n <= 0) return 0;
+        let lo = 0, hi = n - 1;
+        while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1;
+            if (rowTops[mid] <= contentY) lo = mid; else hi = mid - 1;
+        }
+        return lo;
+    };
+
+    // --- Drag to select ------------------------------------------------------------
+    // While selecting, a sideways drag that starts on a photo selects (or, if that
+    // photo was selected, deselects) every photo between it and the finger, in grid
+    // order. Vertical drags still scroll. After a long press the drag may go any
+    // direction. With a mouse, any drag while selecting does the same. Near the
+    // top or bottom edge the grid scrolls along.
+    type DragSelect = { startIndex: number; lastIndex: number; add: boolean; base: Set<string>; x: number; y: number };
+    let dragSel: DragSelect | null = null;
+    // anyDirection: armed by a long press (or a mouse); forceAdd: the long press already
+    // selected the start photo, so the drag selects rather than deselects
+    let dragCandidate: { x: number; y: number; index: number; anyDirection: boolean; forceAdd?: boolean } | null = null;
+    let dragTopEdge = 90;
+    let dragScrollFrame = 0;
+    let suppressNextClick = false;
+    const DRAG_START_PX = 10;
+    const EDGE_PX = 90;
+
+    // The status bar / notch height (env() cannot be read directly from script)
+    let safeTopCache = -1;
+    const safeAreaTop = (): number => {
+        if (safeTopCache >= 0) return safeTopCache;
+        const probe = document.createElement('div');
+        probe.style.cssText = 'position:fixed;top:0;visibility:hidden;padding-top:env(safe-area-inset-top, 0px)';
+        document.body.appendChild(probe);
+        safeTopCache = parseFloat(getComputedStyle(probe).paddingTop) || 0;
+        probe.remove();
+        return safeTopCache;
+    };
+
+    const beginDragSelect = (index: number, x: number, y: number, forceAdd = false) => {
+        const photo = photos[index];
+        if (!photo) return;
+        // Starting on a selected photo deselects; otherwise selects
+        const add = forceAdd || !selected.has(photo.guid);
+        dragTopEdge = EDGE_PX + safeAreaTop();
+        dragSel = { startIndex: index, lastIndex: -1, add, base: new Set(selected), x, y };
+        dragCandidate = null;
+        updateDragSelect(index);
+        if (!dragScrollFrame) dragScrollFrame = requestAnimationFrame(dragAutoScroll);
+    };
+
+    const updateDragSelect = (index: number) => {
+        const d = dragSel;
+        if (!d || index === d.lastIndex) return;
+        d.lastIndex = index;
+        const next = new Set(d.base);
+        const from = Math.min(d.startIndex, index), to = Math.max(d.startIndex, index);
+        for (let i = from; i <= to; i++) {
+            const p = photos[i];
+            if (!p) continue;
+            if (d.add) next.add(p.guid); else next.delete(p.guid);
+        }
+        selected = next;
+        lastToggledIndex = index;
+    };
+
+    const moveDragSelect = (x: number, y: number) => {
+        if (!dragSel) return;
+        dragSel.x = x;
+        dragSel.y = y;
+        updateDragSelect(photoAtPoint(x, y).index);
+    };
+
+    // Scroll while the pointer is near the top or bottom edge, faster nearer the edge
+    const dragAutoScroll = () => {
+        dragScrollFrame = 0;
+        const d = dragSel;
+        if (!d) return;
+        const scroller = listScroller();
+        if (scroller) {
+            const topEdge = dragTopEdge;
+            const bottomEdge = windowHeight - EDGE_PX - 60;
+            let speed = 0;
+            if (d.y < topEdge) speed = -Math.min(1, (topEdge - d.y) / EDGE_PX);
+            else if (d.y > bottomEdge) speed = Math.min(1, (d.y - bottomEdge) / EDGE_PX);
+            if (speed !== 0) {
+                scroller.scrollTop += speed * speed * Math.sign(speed) * 22;
+                updateDragSelect(photoAtPoint(d.x, d.y).index);
+            }
+        }
+        dragScrollFrame = requestAnimationFrame(dragAutoScroll);
+    };
+
+    const endDragSelect = () => {
+        if (dragScrollFrame) cancelAnimationFrame(dragScrollFrame);
+        dragScrollFrame = 0;
+        dragSel = null;
+        dragCandidate = null;
+    };
+
+    // A long press on a photo (PhotoTile) arms a drag in any direction
+    const armDragAfterLongPress = (index: number) => {
+        if (dragCandidate) dragCandidate = { ...dragCandidate, index, anyDirection: true, forceAdd: true };
+    };
+
+    const onMouseDownSelect = (e: MouseEvent) => {
+        if (!selecting || e.button !== 0 || isPhotoModalOpen) return;
+        if (!(e.target as HTMLElement).closest?.('.tile')) return;
+        e.preventDefault(); // no native link/image drag or text selection
+        dragCandidate = { x: e.clientX, y: e.clientY, index: photoAtPoint(e.clientX, e.clientY).index, anyDirection: true };
+        window.addEventListener('mousemove', onMouseMoveSelect);
+        window.addEventListener('mouseup', onMouseUpSelect, { once: true });
+    };
+    const onMouseMoveSelect = (e: MouseEvent) => {
+        if (dragSel) { moveDragSelect(e.clientX, e.clientY); return; }
+        const c = dragCandidate;
+        if (c && Math.hypot(e.clientX - c.x, e.clientY - c.y) > 6) beginDragSelect(c.index, e.clientX, e.clientY);
+    };
+    const onMouseUpSelect = () => {
+        window.removeEventListener('mousemove', onMouseMoveSelect);
+        if (dragSel) suppressNextClick = true; // the click after a drag is not a toggle
+        endDragSelect();
+    };
+    const onClickCapture = (e: MouseEvent) => {
+        if (!suppressNextClick) return;
+        suppressNextClick = false;
+        e.stopPropagation();
+        e.preventDefault();
+    };
+
     // Photo index and position within its row at a screen point
     const photoAtPoint = (x: number, y: number): { index: number; fraction: number } => {
         const scroller = listScroller();
         const contentY = (scroller?.scrollTop ?? 0) + y;
-        let top = 0;
-        let row = rowHeights.length - 1;
-        for (let i = 0; i < rowHeights.length; i++) {
-            if (contentY < top + rowHeights[i]) { row = i; break; }
-            top += rowHeights[i];
-        }
+        let row = rowAtContentY(contentY);
         row = Math.max(1, row);
+        const top = rowTops[row] ?? 0;
         const fraction = rowHeights[row] ? Math.min(1, Math.max(0, (contentY - top) / rowHeights[row])) : 0.5;
         const column = Math.min(chunkSize - 1, Math.max(0, Math.floor(x / (window.innerWidth / chunkSize))));
         const index = Math.min(totalPhotos - 1, Math.max(0, (row - 1) * chunkSize + column));
@@ -391,6 +532,14 @@
         setPinchStyle(el, p.originX, p.originY, p.midX - p.originX, p.midY - p.originY, p.scale);
 
     const onGridTouchStart = (e: TouchEvent) => {
+        if (e.touches.length === 1 && !isPhotoModalOpen && totalPhotos > 0
+            && (e.target as HTMLElement).closest?.('.tile')) {
+            const t = e.touches[0];
+            dragCandidate = { x: t.clientX, y: t.clientY, index: photoAtPoint(t.clientX, t.clientY).index, anyDirection: false };
+        } else {
+            if (dragSel) endDragSelect();
+            dragCandidate = null;
+        }
         if (e.touches.length !== 2 || isPhotoModalOpen || settling || totalPhotos === 0) return;
         const mid = touchMid(e.touches);
         const anchor = photoAtPoint(mid.x, mid.y);
@@ -405,6 +554,30 @@
     };
 
     const onGridTouchMove = (e: TouchEvent) => {
+        if (e.touches.length === 1 && (dragSel || dragCandidate)) {
+            const t = e.touches[0];
+            if (dragSel) {
+                e.preventDefault();
+                moveDragSelect(t.clientX, t.clientY);
+                return;
+            }
+            const c = dragCandidate!;
+            const dx = Math.abs(t.clientX - c.x), dy = Math.abs(t.clientY - c.y);
+            if (Math.max(dx, dy) >= DRAG_START_PX) {
+                // Sideways (or anything after a long press) while selecting: drag-select;
+                // otherwise let the grid scroll
+                if (selecting && (c.anyDirection || dx > dy * 1.2)) {
+                    e.preventDefault();
+                    beginDragSelect(c.index, t.clientX, t.clientY, !!c.forceAdd);
+                    moveDragSelect(t.clientX, t.clientY);
+                } else {
+                    dragCandidate = null;
+                }
+            } else if (c.anyDirection) {
+                e.preventDefault(); // hold the grid still until the drag starts
+            }
+            return;
+        }
         if (!pinch || e.touches.length !== 2) return;
         e.preventDefault();
         const levels = zoomLevels();
@@ -429,6 +602,7 @@
     };
 
     const onGridTouchEnd = async (e: TouchEvent) => {
+        if (e.touches.length === 0 && (dragSel || dragCandidate)) endDragSelect();
         if (!pinch || e.touches.length >= 2) return;
         const p = pinch;
         pinch = null;
@@ -508,6 +682,8 @@
         el.addEventListener('touchend', onGridTouchEnd);
         el.addEventListener('touchcancel', onGridTouchEnd);
         el.addEventListener('wheel', onGridWheel, { passive: false });
+        el.addEventListener('mousedown', onMouseDownSelect);
+        el.addEventListener('click', onClickCapture, true);
         document.addEventListener('gesturestart', preventGesture);
         document.addEventListener('gesturechange', preventGesture);
     };
@@ -519,6 +695,10 @@
         el.removeEventListener('touchend', onGridTouchEnd);
         el.removeEventListener('touchcancel', onGridTouchEnd);
         el.removeEventListener('wheel', onGridWheel);
+        el.removeEventListener('mousedown', onMouseDownSelect);
+        el.removeEventListener('click', onClickCapture, true);
+        window.removeEventListener('mousemove', onMouseMoveSelect);
+        endDragSelect();
         document.removeEventListener('gesturestart', preventGesture);
         document.removeEventListener('gesturechange', preventGesture);
     };
@@ -1018,6 +1198,7 @@
     const metadataParams = (): URLSearchParams => {
         const params = new URLSearchParams();
         if (filterTrash) params.set('trash', 'only');
+        if (currentView === 'album' && currentAlbum) params.set('album', String(currentAlbum.id));
         if (filterFavorites) params.set('fav', '1');
         if (!filterAll) {
             const types: string[] = [];
@@ -1216,7 +1397,12 @@
             openMap();
             return;
         }
+        if (view === 'albums') {
+            openAlbums('browse');
+            return;
+        }
         mapOpen = false;
+        currentAlbum = null;
         if (selecting) stopSelecting();
         currentView = view;
         if (view === 'library') setFilters(true, true, false, false, true, false);
@@ -1229,6 +1415,109 @@
         }
         refreshMetadata('filters');
     };
+
+    // --- Albums ------------------------------------------------------------------
+    const showToast = (text: string) => {
+        toast = text;
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { toast = ''; }, 2600);
+    };
+
+    const photosLabel = (n: number) => `${n} ${n === 1 ? 'photo' : 'photos'}`;
+
+    const openAlbums = async (mode: 'browse' | 'pick') => {
+        handleCloseAllModalsNow();
+        mapOpen = false;
+        albumsMode = mode;
+        albumsOpen = true;
+        albums = null;
+        try {
+            albums = await fetchAlbums();
+        } catch (e) {
+            albumsOpen = false;
+            alert((e as Error).message);
+        }
+    };
+
+    const runAlbumAction = async (action: () => Promise<void>) => {
+        if (albumBusy) return;
+        albumBusy = true;
+        try {
+            await action();
+        } catch (e) {
+            console.error(e);
+            alert((e as Error).message || 'Something went wrong');
+        } finally {
+            albumBusy = false;
+        }
+    };
+
+    // Show an album in the grid (like a view, with every photo type)
+    const showAlbum = (album: AlbumModel) => {
+        if (selecting) stopSelecting();
+        albumsOpen = false;
+        mapOpen = false;
+        areaBbox = null;
+        cameraFilter = null;
+        currentAlbum = album;
+        currentView = 'album';
+        setFilters(true, true, false, false, true, false);
+        refreshMetadata('filters');
+    };
+
+    const addSelectionTo = (album: AlbumModel) => runAlbumAction(async () => {
+        const guids = selectedPhotos.map(p => p.guid);
+        await updateAlbumPhotos(album.id, guids);
+        albumsOpen = false;
+        stopSelecting();
+        showToast(`Added ${photosLabel(guids.length)} to ${album.name}`);
+    });
+
+    const onAlbumChosen = (album: AlbumModel) => {
+        if (albumsMode === 'pick') addSelectionTo(album);
+        else showAlbum(album);
+    };
+
+    const onAlbumCreate = (name: string) => runAlbumAction(async () => {
+        const guids = albumsMode === 'pick' ? selectedPhotos.map(p => p.guid) : [];
+        const album = await createAlbum(name, guids);
+        albumsOpen = false;
+        if (albumsMode === 'pick') {
+            stopSelecting();
+            showToast(`Added ${photosLabel(guids.length)} to ${album.name}`);
+        } else {
+            showAlbum(album);
+        }
+    });
+
+    const removeSelectedFromAlbum = () => runSelectionAction(async () => {
+        if (!currentAlbum) return;
+        const guids = selectedPhotos.map(p => p.guid);
+        await updateAlbumPhotos(currentAlbum.id, [], guids);
+        await refreshMetadata('keep');
+        showToast(`Removed ${photosLabel(guids.length)} from ${currentAlbum.name}`);
+    }, true);
+
+    const downloadCurrentAlbum = () => runAlbumAction(async () => {
+        if (currentAlbum) await downloadAlbum(currentAlbum.id);
+    });
+
+    const renameCurrentAlbum = () => runAlbumAction(async () => {
+        if (!currentAlbum) return;
+        const name = prompt('Album name', currentAlbum.name)?.trim();
+        if (!name || name === currentAlbum.name) return;
+        currentAlbum = await renameAlbum(currentAlbum.id, name);
+    });
+
+    const deleteCurrentAlbum = () => runAlbumAction(async () => {
+        if (!currentAlbum) return;
+        const ok = confirm(`Delete the album “${currentAlbum.name}”? The photos stay in your library.`);
+        if (!ok) return;
+        const name = currentAlbum.name;
+        await deleteAlbum(currentAlbum.id);
+        selectView('library');
+        showToast(`Deleted the album ${name}`);
+    });
 
     // The grid's type/favorite filters (not area/camera/trash), for the map counts
     $: mapFilters = (() => {
@@ -1354,7 +1643,12 @@
     onThisDay={currentView === 'library' && !areaBbox && !cameraFilter ? onThisDay : []}
     areaActive={!!areaBbox}
     camera={cameraFilter}
+    albumName={currentView === 'album' ? currentAlbum?.name ?? null : null}
     closeFromParent={closeAllModalsFromParent}
+    on:leaveAlbum={() => selectView('library')}
+    on:downloadAlbum={downloadCurrentAlbum}
+    on:renameAlbum={renameCurrentAlbum}
+    on:deleteAlbum={deleteCurrentAlbum}
     on:open={(e) => { onThisDayIndex = e.detail.index; onThisDayOpen = true; }}
     on:clearArea={() => { areaBbox = null; refreshMetadata('filters'); }}
     on:clearCamera={() => setCameraFilter(null)}
@@ -1368,6 +1662,7 @@
         <div class="no-photos-available glass">
             <p>{areaBbox || cameraFilter ? 'No photos match this filter'
                 : currentView === 'trash' ? 'Trash is empty'
+                : currentView === 'album' ? 'This album is empty. Select photos in the library and add them with the album button.'
                 : currentView === 'favorites' ? 'No favorites yet' : 'No photos match this filter'}</p>
         </div>
     {:else}
@@ -1406,7 +1701,7 @@
                                 focused={focusedIndex === photoIndex}
                                 on:open={() => openModal(currentPhotoMeta, photoIndex)}
                                 on:toggle={(e) => { if (!selecting) startSelecting(); toggleSelected(photoIndex, e.detail.shift); }}
-                                on:longpress={() => { if (!selecting) startSelecting(photoIndex); else toggleSelected(photoIndex, true); }}
+                                on:longpress={() => { if (!selecting) startSelecting(photoIndex); else toggleSelected(photoIndex, true); armDragAfterLongPress(photoIndex); }}
                             />
                         {/if}
                     </div>
@@ -1424,15 +1719,30 @@
         count={selectedPhotos.length}
         allFavorites={allSelectedFavorites}
         inTrash={currentView === 'trash'}
+        inAlbum={currentView === 'album'}
         canShare={shareSupported}
-        busy={selectionBusy}
+        busy={selectionBusy || albumBusy}
+        on:addToAlbum={() => openAlbums('pick')}
+        on:removeFromAlbum={removeSelectedFromAlbum}
         on:favorite={favoriteSelected}
         on:trash={trashSelected}
         on:download={downloadSelected}
         on:share={shareSelected}
         on:cancel={stopSelecting} />
 {:else}
-    <BottomBar active={mapOpen ? 'places' : currentView} raised={mapOpen} on:select={(e) => selectView(e.detail)} />
+    <BottomBar active={mapOpen ? 'places' : albumsOpen || currentView === 'album' ? 'albums' : currentView}
+        raised={mapOpen} on:select={(e) => selectView(e.detail)} />
+{/if}
+
+{#if albumsOpen}
+    <AlbumsSheet {albums} mode={albumsMode} pickCount={selectedPhotos.length} busy={albumBusy}
+        on:choose={(e) => onAlbumChosen(e.detail)}
+        on:create={(e) => onAlbumCreate(e.detail)}
+        on:close={() => albumsOpen = false} />
+{/if}
+
+{#if toast}
+    <div class="toast glass" role="status" transition:fade={{ duration: 180 }}>{toast}</div>
 {/if}
 
 <style>
@@ -1497,6 +1807,21 @@
         animation: spin 0.9s linear infinite;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
+
+    .toast {
+        position: fixed;
+        left: 50%;
+        bottom: max(84px, calc(env(safe-area-inset-bottom, 0px) + 76px));
+        transform: translateX(-50%);
+        z-index: 50;
+        max-width: calc(100vw - 32px);
+        padding: 10px 16px;
+        border-radius: 18px;
+        font-size: 14px;
+        font-weight: 500;
+        text-align: center;
+        pointer-events: none;
+    }
 
     .no-photos-available {
         position: absolute;

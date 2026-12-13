@@ -88,10 +88,13 @@ export const GET: RequestHandler = async ({ params }) => {
     }, { highWaterMark: 4 });
 
     const stamp = new Date().toISOString().substring(0, 10);
+    const fileName = pending.name ? `${pending.name}.zip` : `mPhotos ${stamp} (${guids.length}).zip`;
+    // ASCII fallback plus the UTF-8 name (album names may contain å, ä, ö, ...)
+    const ascii = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
     return new Response(body, {
         headers: {
             'Content-Type': 'application/zip',
-            'Content-Disposition': `attachment; filename="mPhotos ${stamp} (${guids.length}).zip"`
+            'Content-Disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
         }
     });
 };

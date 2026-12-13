@@ -1,12 +1,12 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { env } from '$env/dynamic/private';
-import type { DateIndexEntry, PhotoModel, PhotoServerModel } from '$api';
+import type { AlbumModel, DateIndexEntry, PhotoModel, PhotoServerModel } from '$api';
 import { getImageDimensions, getVideoDimensions, getVideoDuration, getHashString, getDateTakenFromPath } from '$helpers/imagehelper';
 import { getFileInfosRecursively, photosMetaCacheKey, photosVersionKey, photosLoadedKey, withIngestionLock, normalizeLivePhotoLinks } from '$helpers/filehelper';
 import { memoryCache } from '$helpers/memorycache';
 import { scheduleMediaRepair, removeMediaFiles } from '$lib/server/media';
-import { loadPhotosFromDb, savePhotos, deleteExtras, getGuidSet, getExtrasMap, cameraName, versions } from '$lib/server/db';
+import { loadPhotosFromDb, savePhotos, deleteExtras, getGuidSet, getExtrasMap, cameraName, versions, listAlbumRows, getAlbumGuids } from '$lib/server/db';
 import { scheduleExtras } from '$lib/server/extras';
 
 const originalsDir = env.ORIGINAL_PHOTOS || '/originals';
@@ -228,6 +228,8 @@ export interface ViewParams {
     camera: string | null;
     /** south, west, north, east */
     bbox: [number, number, number, number] | null;
+    /** Only photos in this album */
+    album: number | null;
 }
 
 export interface MetadataView {
@@ -260,7 +262,8 @@ export function parseViewParams(url: URL): ViewParams {
         fav: url.searchParams.get('fav') === '1',
         types,
         camera: url.searchParams.get('camera') || null,
-        bbox
+        bbox,
+        album: /^\d+$/.test(url.searchParams.get('album') || '') ? Number(url.searchParams.get('album')) : null
     };
 }
 
@@ -326,17 +329,20 @@ let viewCache: { key: string; view: MetadataView } | null = null;
 
 export function getView(params: ViewParams): MetadataView {
     const photos = getPhotos();
-    const cacheKey = [JSON.stringify(params), memoryCache[photosVersionKey] || 0, photos.length, versions.favTrash, versions.extras].join('|');
+    const cacheKey = [JSON.stringify(params), memoryCache[photosVersionKey] || 0, photos.length, versions.favTrash, versions.extras, versions.albums].join('|');
     if (viewCache && viewCache.key === cacheKey) return viewCache.view;
 
     const favoriteSet = getGuidSet('favorites');
     const trashSet = getGuidSet('trash');
     const extras = getExtrasMap();
     const typeFns = params.types.map(t => typePredicates[t]).filter(fn => fn != null);
+    // An album that does not exist (deleted) shows nothing
+    const albumSet = params.album != null ? (getAlbumGuids(params.album) ?? new Set<string>()) : null;
 
     const list: PhotoModel[] = photos
         .filter(x => (params.trash === 'only') === trashSet.has(x.guid))
         .filter(x => !isHiddenCompanion(x))
+        .filter(x => !albumSet || albumSet.has(x.guid))
         .filter(x => typeFns.length === 0 || typeFns.some(fn => fn(x)))
         .filter(x => !params.fav || favoriteSet.has(x.guid))
         .filter(x => !params.camera || cameraName(extras.get(x.guid)) === params.camera)
@@ -351,6 +357,25 @@ export function getView(params: ViewParams): MetadataView {
     const view: MetadataView = { list, dateIndex: buildDateIndex(list) };
     viewCache = { key: cacheKey, view };
     return view;
+}
+
+// All albums, newest first, with their photo count and cover (newest photo),
+// not counting trashed photos or photos no longer in the library.
+export function getAlbums(): AlbumModel[] {
+    const trashSet = getGuidSet('trash');
+    return listAlbumRows().map(row => {
+        const guids = getAlbumGuids(row.id) ?? new Set<string>();
+        let count = 0;
+        let cover: PhotoServerModel | null = null;
+        for (const guid of guids) {
+            if (trashSet.has(guid)) continue;
+            const photo = findPhoto(guid);
+            if (!photo) continue;
+            count++;
+            if (!cover || photo.dateTaken > cover.dateTaken) cover = photo;
+        }
+        return { id: row.id, name: row.name, created: row.created, count, coverGuid: cover?.guid ?? null };
+    }).sort((a, b) => b.created.localeCompare(a.created));
 }
 
 // Photos from the same day of the year in earlier years (excluding trash).
