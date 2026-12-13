@@ -13,12 +13,13 @@
     import SelectionBar from '$components/SelectionBar.svelte';
     import TopChips from '$components/TopChips.svelte';
     import AlbumsSheet from '$components/AlbumsSheet.svelte';
-    import type { AlbumModel } from '$api';
+    import type { AlbumModel, AlbumSuggestion } from '$api';
     import { getCookie, setCookie } from '$lib/client/cookies';
     import { LoopClipCache } from '$lib/client/loopCache';
     import { warmPlaceholders } from '$lib/client/placeholder';
     import { fetchRange, fetchOnThisDay, bulk, downloadMany, shareMany, canShareFiles, type RangeResult,
-        fetchAlbums, createAlbum, renameAlbum, deleteAlbum, updateAlbumPhotos, downloadAlbum } from '$lib/client/api';
+        fetchAlbums, createAlbum, renameAlbum, deleteAlbum, updateAlbumPhotos, downloadAlbum,
+        fetchAlbumSuggestions, answerAlbumSuggestions } from '$lib/client/api';
 
     let virtualList: VirtualList;
     
@@ -113,6 +114,7 @@
     let albumsOpen = false;
     let albumsMode: 'browse' | 'pick' = 'browse';
     let albums: AlbumModel[] | null = null;
+    let albumSuggestions: AlbumSuggestion[] | null = null;  // folders offered as albums
     let currentAlbum: AlbumModel | null = null;   // shown in the grid when currentView is 'album'
     let albumBusy = false;
     let toast = '';
@@ -1431,6 +1433,11 @@
         albumsMode = mode;
         albumsOpen = true;
         albums = null;
+        if (mode === 'browse') {
+            albumSuggestions = null;
+            // Suggestions are optional: a failure just shows none
+            fetchAlbumSuggestions().then(list => { albumSuggestions = list; }).catch(() => { albumSuggestions = []; });
+        }
         try {
             albums = await fetchAlbums();
         } catch (e) {
@@ -1438,6 +1445,18 @@
             alert((e as Error).message);
         }
     };
+
+    // The user picked folders to turn into albums
+    const acceptAlbumSuggestions = (folders: string[]) => runAlbumAction(async () => {
+        const { created } = await answerAlbumSuggestions(folders);
+        [albums, albumSuggestions] = await Promise.all([fetchAlbums(), fetchAlbumSuggestions()]);
+        showToast(`Created ${created} ${created === 1 ? 'album' : 'albums'}`);
+    });
+
+    const dismissAlbumSuggestion = (folder: string) => runAlbumAction(async () => {
+        await answerAlbumSuggestions([], [folder]);
+        albumSuggestions = (albumSuggestions ?? []).filter(s => s.folder !== folder);
+    });
 
     const runAlbumAction = async (action: () => Promise<void>) => {
         if (albumBusy) return;
@@ -1736,6 +1755,9 @@
 
 {#if albumsOpen}
     <AlbumsSheet {albums} mode={albumsMode} pickCount={selectedPhotos.length} busy={albumBusy}
+        suggestions={albumsMode === 'browse' ? albumSuggestions : null}
+        on:acceptSuggestions={(e) => acceptAlbumSuggestions(e.detail)}
+        on:dismissSuggestion={(e) => dismissAlbumSuggestion(e.detail)}
         on:choose={(e) => onAlbumChosen(e.detail)}
         on:create={(e) => onAlbumCreate(e.detail)}
         on:close={() => albumsOpen = false} />

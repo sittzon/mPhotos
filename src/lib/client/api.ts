@@ -1,4 +1,4 @@
-import { decodePhotos, type AlbumModel, type MetadataRangeResponse, type PhotoInfo, type PhotoModel, type PlaceCluster } from '$api';
+import { decodePhotos, type AlbumModel, type AlbumSuggestion, type MetadataRangeResponse, type PhotoInfo, type PhotoModel, type PlaceCluster } from '$api';
 
 export interface RangeResult {
     total: number;
@@ -179,4 +179,13 @@ export async function downloadAlbum(id: number): Promise<void> {
     document.body.appendChild(a);
     a.click();
     a.remove();
+}
+
+export async function fetchAlbumSuggestions(): Promise<AlbumSuggestion[]> {
+    return jsonOrThrow(await fetch('/api/albums/suggestions'), 'load album suggestions');
+}
+
+/** Create albums from the accepted folders and/or stop suggesting the dismissed ones */
+export async function answerAlbumSuggestions(accept: string[], dismiss: string[] = []): Promise<{ created: number }> {
+    return jsonOrThrow(await postJson('/api/albums/suggestions', { accept, dismiss }), 'update album suggestions');
 }

@@ -100,3 +100,15 @@ export interface AlbumModel {
     /** Photo shown on the album card (newest in the album), null when empty */
     coverGuid: string | null;
 }
+
+/** A photo folder that looks like an event, offered as an album (see albumSuggestions.ts) */
+export interface AlbumSuggestion {
+    /** Folder relative to the originals folder, e.g. "2019/20190921 Emil Namngivning" */
+    folder: string;
+    name: string;
+    count: number;
+    coverGuid: string;
+    /** Date of the first and last photo (YYYY-MM-DD) */
+    from: string;
+    to: string;
+}

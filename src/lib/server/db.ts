@@ -92,6 +92,9 @@ export function getDb(): DatabaseSync {
             PRIMARY KEY (albumId, guid)
         );
     `);
+    // Albums made from a photo folder remember it (added after the first albums release)
+    const albumColumns = db.prepare('PRAGMA table_info(albums)').all() as { name: string }[];
+    if (!albumColumns.some(c => c.name === 'sourceFolder')) db.exec('ALTER TABLE albums ADD COLUMN sourceFolder TEXT');
     migrateFromJson(db);
     return db;
 }
@@ -228,7 +231,7 @@ export function toggleMembership(table: 'favorites' | 'trash', guid: string): bo
 // --- Albums --------------------------------------------------------------------
 // Virtual albums: names plus sets of photo guids. Kept in memory once read.
 
-export interface AlbumRow { id: number; name: string; created: string }
+export interface AlbumRow { id: number; name: string; created: string; sourceFolder: string | null }
 
 /** A usable album name (trimmed, single spaces, at most 100 characters), or null */
 export const cleanAlbumName = (name: unknown): string | null => {
@@ -243,8 +246,8 @@ function albumState() {
     if (albumCache) return albumCache;
     const database = getDb();
     const albums = new Map<number, AlbumRow>();
-    for (const row of database.prepare('SELECT id, name, created FROM albums').all() as unknown as AlbumRow[]) {
-        albums.set(row.id, { id: row.id, name: row.name, created: row.created });
+    for (const row of database.prepare('SELECT id, name, created, sourceFolder FROM albums').all() as unknown as AlbumRow[]) {
+        albums.set(row.id, { id: row.id, name: row.name, created: row.created, sourceFolder: row.sourceFolder ?? null });
     }
     const members = new Map<number, Set<string>>();
     for (const id of albums.keys()) members.set(id, new Set());
@@ -279,17 +282,17 @@ export function getAlbumGuids(id: number): Set<string> | undefined {
     return albumState().members.get(id);
 }
 
-export function createAlbum(name: string, guids: string[] = []): AlbumRow {
+export function createAlbum(name: string, guids: string[] = [], sourceFolder: string | null = null): AlbumRow {
     const state = albumState();
     const created = new Date().toISOString();
     let id = 0;
     inTransaction(() => {
-        const result = getDb().prepare('INSERT INTO albums (name, created) VALUES (?, ?)').run(name, created);
+        const result = getDb().prepare('INSERT INTO albums (name, created, sourceFolder) VALUES (?, ?, ?)').run(name, created, sourceFolder);
         id = Number(result.lastInsertRowid);
         const insert = getDb().prepare('INSERT OR IGNORE INTO album_photos (albumId, guid, added) VALUES (?, ?, ?)');
         for (const guid of guids) insert.run(id, guid, created);
     });
-    const row = { id, name, created };
+    const row = { id, name, created, sourceFolder };
     state.albums.set(id, row);
     state.members.set(id, new Set(guids));
     versions.albums++;
@@ -316,6 +319,26 @@ export function deleteAlbum(id: number): boolean {
     state.members.delete(id);
     versions.albums++;
     return true;
+}
+
+// Folders the user chose not to turn into albums
+export function getDismissedFolders(): Set<string> {
+    const row = getDb().prepare(`SELECT value FROM settings WHERE key = 'dismissedAlbumFolders'`).get() as { value: string } | undefined;
+    try {
+        const list = row ? JSON.parse(row.value) : [];
+        return new Set(Array.isArray(list) ? list.filter((x: unknown) => typeof x === 'string') : []);
+    } catch {
+        return new Set();
+    }
+}
+
+export function dismissFolders(folders: string[]): void {
+    if (folders.length === 0) return;
+    const set = getDismissedFolders();
+    for (const f of folders) set.add(f);
+    getDb().prepare(`INSERT INTO settings (key, value) VALUES ('dismissedAlbumFolders', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(JSON.stringify([...set]));
+    versions.albums++;
 }
 
 /** Add and/or remove photos. Returns false when the album does not exist. */
